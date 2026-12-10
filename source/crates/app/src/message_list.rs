@@ -1488,6 +1488,32 @@ impl MessageListModel {
         }
     }
 
+    /// Whether keyboard focus is on the attached list view or one of its
+    /// rows. `false` when no widgets are attached. Read *before*
+    /// `apply_layout` splices anything, for the same reason as
+    /// `scroll_at_top`: the splice can destroy the focused row.
+    fn list_has_focus(&self) -> bool {
+        let Some((_, view)) = self.scroller.borrow().clone() else {
+            return false;
+        };
+        let focus = view.root().and_then(|root| root.focus());
+        focus.is_some_and(|widget| widget == *view.upcast_ref::<gtk::Widget>() || widget.is_ancestor(&view))
+    }
+
+    /// Moves the list's keyboard focus to row `index` - not its selection,
+    /// which the caller has already set - so the arrow keys move on from
+    /// that row. `GtkListView` keeps its own focus position, separate from
+    /// the selection, and loses it when the focused row is spliced out; with
+    /// none, the next arrow key starts again at row 0.
+    fn focus_row(&self, index: u32) {
+        let Some((_, view)) = self.scroller.borrow().clone() else {
+            return;
+        };
+        if index < self.selection.n_items() {
+            view.scroll_to(index, gtk::ListScrollFlags::FOCUS, None);
+        }
+    }
+
     /// Puts the viewport back at row 0 after a rebuild that started there.
     ///
     /// `GtkListView` anchors its viewport to an *item*, not to a pixel offset:
@@ -1891,6 +1917,9 @@ impl MessageListModel {
         // splices move the adjustment - see `pin_to_top` for why arriving mail
         // otherwise lands off-screen above them.
         let was_at_top = self.scroll_at_top();
+        // Likewise whether keyboard focus is in the list: the splices can
+        // destroy the focused row widget, after which focus is elsewhere.
+        let had_focus = self.list_has_focus();
 
         // Snapshot what the user has collapsed before anything is spliced.
         self.capture_collapsed();
@@ -2017,10 +2046,23 @@ impl MessageListModel {
             }
         }
 
-        self.restore_selection(previous_selection, previous_single_index);
+        let fallback = self.restore_selection(previous_selection, previous_single_index);
 
-        // Last, after `restore_selection`: that call can `select_item`, which
-        // moves focus and with it the anchor `pin_to_top` is correcting.
+        // The selected row was replaced (a delete, archive or move of it):
+        // its row widget, and with it the list's keyboard focus, went with
+        // the splice. Put focus on the row now highlighted, so the arrow
+        // keys carry on from there rather than from the top of the list.
+        // Only when the list had focus to begin with, so a rebuild never
+        // pulls focus out of the search box or the reading pane.
+        if had_focus {
+            if let Some(index) = fallback {
+                self.focus_row(index);
+            }
+        }
+
+        // Last, after `restore_selection` and `focus_row`: they can move
+        // the selection and focus, and with them the anchor `pin_to_top` is
+        // correcting.
         if was_at_top {
             self.pin_to_top();
         }
@@ -2339,10 +2381,14 @@ impl MessageListModel {
     /// selection handler in `window.rs` re-derives its state from scratch
     /// each time it fires, so N firings would re-run that logic (and briefly
     /// flash through intermediate partial-selection states) for no reason.
-    fn restore_selection(&self, previous: Vec<RowIdentity>, previous_single_index: u32) {
+    ///
+    /// Returns the position it fell back to, when it did, so `apply_layout`
+    /// can move keyboard focus there too (see `focus_row`); `None` when the
+    /// selection was restored, left empty, or there was nothing to restore.
+    fn restore_selection(&self, previous: Vec<RowIdentity>, previous_single_index: u32) -> Option<u32> {
         let n = self.selection.n_items();
         if n == 0 {
-            return;
+            return None;
         }
         let previous: HashSet<RowIdentity> = previous.into_iter().collect();
         let survivors = gtk::Bitset::new_empty();
@@ -2357,25 +2403,26 @@ impl MessageListModel {
         }
         if survivor_count > 0 {
             self.selection.set_selection(&survivors, &gtk::Bitset::new_range(0, n));
-            return;
+            return None;
         }
         if previous.len() != 1 || previous_single_index == gtk::INVALID_LIST_POSITION {
             // Either nothing was selected before, or several messages were
             // and none survived - there's no single fallback position that
             // makes sense for a vanished multi-selection (see doc above).
-            return;
+            return None;
         }
         // Exactly one row was selected before and it's gone: preserve the
         // old single-selection "highlight follows deletion" UX by falling
         // back to whatever now occupies its old position, walking forward
-        // past any section header so the highlight never parks on one.
-        let mut index = previous_single_index.min(n - 1);
-        while index < n && self.message_at(index).is_none() {
-            index += 1;
-        }
-        if index < n {
-            self.selection.select_item(index, true);
-        }
+        // past any header so the highlight never parks on one. When nothing
+        // follows (the last message was the one removed), walk back to the
+        // message before it instead.
+        let start = previous_single_index.min(n - 1);
+        let index = (start..n)
+            .find(|&i| self.message_at(i).is_some())
+            .or_else(|| (0..start).rev().find(|&i| self.message_at(i).is_some()))?;
+        self.selection.select_item(index, true);
+        Some(index)
     }
 
     /// The identity of the row at flat position `i`: a message or a
@@ -4157,6 +4204,99 @@ mod tests {
         let groups: Vec<GroupKey> = model.sections.borrow().keys().cloned().collect();
         assert_eq!(groups.len(), 1, "only the Today group is left: {groups:?}");
         assert_eq!(model.selection.n_items(), 3, "Today's header and both messages");
+    }
+
+    /// Deleting the focused, selected message moves keyboard focus to the
+    /// message now highlighted in its place, so the arrow keys carry on from
+    /// there. `GtkListView` keeps a focus position apart from the selection,
+    /// and loses it when the focused row is spliced out; with none, the next
+    /// Up or Down started again at the top of the list. Focus elsewhere in
+    /// the window is left alone, and deleting the last message highlights the
+    /// one before it.
+    #[test]
+    fn deleting_the_focused_message_keeps_keyboard_focus_in_place() {
+        if !crate::gtk_test::gtk_ready() {
+            return;
+        }
+        // All in the "Older" section: its header is row 0, messages 1..
+        let base = Utc::now() - chrono::Duration::days(400);
+        let at = |uid: u32| summary(uid, base - chrono::Duration::hours(uid as i64));
+        let model = Rc::new(MessageListModel::build());
+
+        let factory = gtk::SignalListItemFactory::new();
+        factory.connect_setup(|_, item| {
+            let item = item.downcast_ref::<gtk::ListItem>().expect("a list item");
+            item.set_child(Some(&gtk::Label::new(None)));
+        });
+        let weak_model = Rc::downgrade(&model);
+        factory.connect_bind(move |_, item| {
+            let item = item.downcast_ref::<gtk::ListItem>().expect("a list item");
+            let label = item.child().and_downcast::<gtk::Label>().expect("a label");
+            let text = weak_model
+                .upgrade()
+                .and_then(|model| model.message_at(item.position()))
+                .map(|(_, uid)| uid.0.to_string())
+                .unwrap_or_default();
+            label.set_text(&text);
+        });
+        let view = gtk::ListView::new(Some(model.selection.clone()), Some(factory));
+        let scroller = gtk::ScrolledWindow::builder().child(&view).vexpand(true).build();
+        let entry = gtk::Entry::new();
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.append(&entry);
+        content.append(&scroller);
+        let window = gtk::Window::builder().child(&content).default_width(300).default_height(400).build();
+        model.attach_scroller(&scroller, &view);
+        window.present();
+        let drain = || {
+            let context = glib::MainContext::default();
+            while context.pending() {
+                context.iteration(false);
+            }
+        };
+        // The uid on the row that has keyboard focus, if a row has it.
+        let focused_uid = || -> Option<String> {
+            let focus = gtk::prelude::GtkWindowExt::focus(&window)?;
+            let label = focus.downcast_ref::<gtk::Label>().cloned().or_else(|| focus.first_child().and_downcast::<gtk::Label>())?;
+            Some(label.text().to_string())
+        };
+        let selected_uids = || -> Vec<u32> { model.selected_summaries().iter().map(|m| m.uid.0).collect() };
+
+        model.repopulate(vec![at(1), at(2), at(3), at(4)], SortKey::Date, true);
+        drain();
+        model.selection.select_item(2, true);
+        view.grab_focus();
+        view.scroll_to(2, gtk::ListScrollFlags::FOCUS, None);
+        drain();
+        assert_eq!(focused_uid().as_deref(), Some("2"), "the test needs message 2 focused to start with");
+
+        // Delete message 2: message 3 takes its place, highlighted and focused.
+        model.repopulate(vec![at(1), at(3), at(4)], SortKey::Date, true);
+        drain();
+        assert_eq!(selected_uids(), vec![3], "the next message is highlighted");
+        assert_eq!(focused_uid().as_deref(), Some("3"), "keyboard focus moved to the highlighted message");
+
+        // Delete the last message: the one before it is highlighted and focused.
+        model.selection.select_item(3, true);
+        view.scroll_to(3, gtk::ListScrollFlags::FOCUS, None);
+        drain();
+        assert_eq!(focused_uid().as_deref(), Some("4"));
+        model.repopulate(vec![at(1), at(3)], SortKey::Date, true);
+        drain();
+        assert_eq!(selected_uids(), vec![3], "deleting the last message highlights the one before it");
+        assert_eq!(focused_uid().as_deref(), Some("3"));
+
+        // Focus in another widget stays there when the selected message goes.
+        entry.grab_focus();
+        drain();
+        model.repopulate(vec![at(1)], SortKey::Date, true);
+        drain();
+        assert_eq!(selected_uids(), vec![1]);
+        assert!(
+            entry.has_focus() || entry.focus_child().is_some() || gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|w| w.is_ancestor(&entry)),
+            "a rebuild must not take focus from outside the list"
+        );
+        window.destroy();
     }
 
     /// Every message row object in the model's section stores, in order.

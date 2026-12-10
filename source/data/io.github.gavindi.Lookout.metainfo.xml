@@ -75,6 +75,11 @@
     <color type="primary" scheme_preference="dark">#006cb7</color>
   </branding>
   <releases>
+    <release version="0.9.322" date="2026-12-11">
+      <description>
+        <p>After you delete a message with the keyboard, the arrow keys now carry on from the message highlighted in its place instead of jumping back to the top of the list. Deleting the last message in a list highlights the one before it.</p>
+      </description>
+    </release>
     <release version="0.9.321" date="2026-11-19">
       <description>
         <p>Lookout uses less memory: the window background is loaded at your screen's size instead of full size, folder and calendar "⋯" menus are created only when you open them, and contact photos are loaded at the size they are shown. The People list is now built only when you open People.</p>
