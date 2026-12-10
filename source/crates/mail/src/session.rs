@@ -7,7 +7,7 @@ use async_imap::imap_proto::types::{MailboxDatum, MessageSection, NameAttribute,
 use async_imap::types::Fetch;
 use async_imap::Session;
 use futures::TryStreamExt;
-use lookout_core::mailbox::role_from_special_use;
+use lookout_core::mailbox::{guess_role_from_name, settle_roles, special_use_role};
 use lookout_core::{AccountId, BodyPart, EmailBody, EmailSummary, Mailbox, MailboxId, MailboxRole, SystemFlagBit, Uid, UidValidity};
 
 use crate::auth::XOAuth2Authenticator;
@@ -6693,23 +6693,53 @@ fn list_entry_is_unselectable(attributes: &[NameAttribute]) -> bool {
     })
 }
 
+/// A `LIST` attribute as the server spelled it on the wire (`\Sent`,
+/// `\NonExistent`, ...). The parser turns the RFC 6154 names into enum
+/// variants whose `Debug` form drops the backslash (`Sent`), so reading roles
+/// from the `Debug` strings never matched and every role came from a name
+/// guess (issue #6).
+fn wire_attribute(attribute: &NameAttribute) -> String {
+    match attribute {
+        NameAttribute::NoInferiors => "\\Noinferiors".into(),
+        NameAttribute::NoSelect => "\\Noselect".into(),
+        NameAttribute::Marked => "\\Marked".into(),
+        NameAttribute::Unmarked => "\\Unmarked".into(),
+        NameAttribute::All => "\\All".into(),
+        NameAttribute::Archive => "\\Archive".into(),
+        NameAttribute::Drafts => "\\Drafts".into(),
+        NameAttribute::Flagged => "\\Flagged".into(),
+        NameAttribute::Junk => "\\Junk".into(),
+        NameAttribute::Sent => "\\Sent".into(),
+        NameAttribute::Trash => "\\Trash".into(),
+        NameAttribute::Extension(name) => name.to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
 /// Builds a `Mailbox` from one LIST response entry, minus the count fields
 /// (filled from the STATUS items a LIST-STATUS response pairs with it, or by
 /// a later SELECT/STATUS). `None` for an unselectable name (`\NoSelect` or
 /// `\NonExistent`) - those get no STATUS items (RFC 5819 §2) and can't be
 /// SELECTed, so every caller must treat them as absent.
-fn mailbox_from_list_parts(account_id: &AccountId, name: &str, delimiter: Option<&str>, attributes: &[NameAttribute]) -> Option<Mailbox> {
+///
+/// The `bool` says whether the role came from the server's own special-use
+/// attribute rather than a guess from the name; `settle_roles` needs it.
+fn mailbox_from_list_parts(account_id: &AccountId, name: &str, delimiter: Option<&str>, attributes: &[NameAttribute]) -> Option<(Mailbox, bool)> {
     if list_entry_is_unselectable(attributes) {
         return None;
     }
+    // `flags` keeps the `Debug` spelling (`NoInferiors`), which the folder
+    // menu and folder creation compare against.
     let attrs: Vec<String> = attributes.iter().map(|a| format!("{a:?}")).collect();
+    let wire: Vec<String> = attributes.iter().map(wire_attribute).collect();
     let delimiter = delimiter.and_then(|d| d.chars().next()).unwrap_or('/');
     // The id keeps the raw wire path; only the displayed segment is decoded
     // from modified UTF-7, so a non-ASCII folder name reads as typed.
     let display_name = crate::mailbox_name::decode(crate::mailbox_name::leaf(name, delimiter));
-    let role = role_from_special_use(&attrs, &display_name);
+    let special_use = special_use_role(&wire);
+    let role = special_use.unwrap_or_else(|| guess_role_from_name(&display_name));
 
-    Some(Mailbox {
+    let mailbox = Mailbox {
         id: MailboxId::new(account_id, name),
         account_id: account_id.clone(),
         name: display_name,
@@ -6723,7 +6753,16 @@ fn mailbox_from_list_parts(account_id: &AccountId, name: &str, delimiter: Option
         unread: 0,
         flags: attrs,
         subscribed: true,
-    })
+    };
+    Some((mailbox, special_use.is_some()))
+}
+
+/// Settles a freshly listed account's roles (see `settle_roles`) and drops
+/// the per-mailbox "role came from an attribute" markers.
+fn settled_mailboxes(listed: Vec<(Mailbox, bool)>) -> Vec<Mailbox> {
+    let (mut mailboxes, attributed): (Vec<Mailbox>, Vec<bool>) = listed.into_iter().unzip();
+    settle_roles(&mut mailboxes, &attributed);
+    mailboxes
 }
 
 /// Applies one mailbox's `STATUS` items to `mailbox` - the fields
@@ -6753,7 +6792,7 @@ fn apply_status_items(mailbox: &mut Mailbox, status: &[StatusAttribute]) {
 async fn list_mailboxes_with_status(session: &mut Session<SessionStream>, account_id: &AccountId, condstore: bool) -> Result<Vec<Mailbox>> {
     let query = format!("LIST \"\" \"*\" RETURN (STATUS {})", status_count_query(condstore));
     session.run_command(query).await?;
-    let mut mailboxes: Vec<Mailbox> = Vec::new();
+    let mut mailboxes: Vec<(Mailbox, bool)> = Vec::new();
     let mut statuses: Vec<(String, Vec<StatusAttribute>)> = Vec::new();
     while let Some(response) = session.read_response().await? {
         match response.parsed() {
@@ -6779,11 +6818,11 @@ async fn list_mailboxes_with_status(session: &mut Session<SessionStream>, accoun
         }
     }
     for (mailbox_name, status) in statuses {
-        if let Some(mailbox) = mailboxes.iter_mut().find(|m| m.name == mailbox_name) {
+        if let Some((mailbox, _)) = mailboxes.iter_mut().find(|(m, _)| m.name == mailbox_name) {
             apply_status_items(mailbox, &status);
         }
     }
-    Ok(mailboxes)
+    Ok(settled_mailboxes(mailboxes))
 }
 
 /// Lists the account's mailboxes. On a LIST-STATUS (RFC 5819) connection the
@@ -6804,13 +6843,11 @@ async fn list_mailboxes(session: &mut Session<SessionStream>, account_id: &Accou
         }
     }
     let names: Vec<_> = session.list(Some(""), Some("*")).await?.try_collect().await?;
-    let mut mailboxes = Vec::with_capacity(names.len());
-    for name in &names {
-        if let Some(mailbox) = mailbox_from_list_parts(account_id, name.name(), name.delimiter(), name.attributes()) {
-            mailboxes.push(mailbox);
-        }
-    }
-    Ok((mailboxes, false))
+    let listed = names
+        .iter()
+        .filter_map(|name| mailbox_from_list_parts(account_id, name.name(), name.delimiter(), name.attributes()))
+        .collect();
+    Ok((settled_mailboxes(listed), false))
 }
 
 /// The STATUS data items a folder-count refresh asks for. `HIGHESTMODSEQ`
@@ -9295,11 +9332,58 @@ mod tests {
         )
         .is_none());
         assert!(mailbox_from_list_parts(&account, "Registrations", Some("/"), &[NameAttribute::Extension("\\nonexistent".into())]).is_none());
-        let m = mailbox_from_list_parts(&account, "Work/Sent", Some("/"), &[NameAttribute::Sent]).unwrap();
-        assert_eq!(m.id, MailboxId::new(&account, "Work/Sent"));
-        assert_eq!(m.name, "Sent");
+        // The role comes from the special-use attribute, not the name: a
+        // localized Gmail folder carries `\Sent` under any name.
+        let (m, attributed) = mailbox_from_list_parts(&account, "[Gmail]/Gesendet", Some("/"), &[NameAttribute::Sent]).unwrap();
+        assert_eq!(m.id, MailboxId::new(&account, "[Gmail]/Gesendet"));
+        assert_eq!(m.name, "Gesendet");
         assert_eq!(m.delimiter, '/');
         assert_eq!(m.role, MailboxRole::Sent);
+        assert!(attributed);
+        // XLIST-era attributes arrive as extensions.
+        let (m, _) = mailbox_from_list_parts(&account, "[Gmail]/Spam", Some("/"), &[NameAttribute::Extension("\\Spam".into())]).unwrap();
+        assert_eq!(m.role, MailboxRole::Junk);
+        // `flags` keeps the spelling the folder menu compares against.
+        let (m, _) = mailbox_from_list_parts(&account, "Leaf", Some("/"), &[NameAttribute::NoInferiors]).unwrap();
+        assert_eq!(m.flags, vec!["NoInferiors".to_string()]);
+        // A name guess is a guess, and says so.
+        let (m, attributed) = mailbox_from_list_parts(&account, "Sent", Some("/"), &[]).unwrap();
+        assert_eq!(m.role, MailboxRole::Sent);
+        assert!(!attributed);
+    }
+
+    #[test]
+    fn gmail_labels_named_like_its_folders_do_not_take_their_roles() {
+        // Issue #6: a Gmail account with "Sent" and "Deleted Items" labels
+        // showed two "Sent Items" and two "Deleted Items" folders.
+        let account = AccountId("acc".into());
+        let hc = || NameAttribute::Extension("\\HasNoChildren".into());
+        let entries: Vec<(&str, Vec<NameAttribute>)> = vec![
+            ("INBOX", vec![hc()]),
+            ("Deleted Items", vec![hc()]),
+            ("Sent", vec![hc()]),
+            ("[Gmail]", vec![NameAttribute::Extension("\\HasChildren".into()), NameAttribute::NoSelect]),
+            ("[Gmail]/All Mail", vec![hc(), NameAttribute::All]),
+            ("[Gmail]/Bin", vec![hc(), NameAttribute::Trash]),
+            ("[Gmail]/Sent Mail", vec![hc(), NameAttribute::Sent]),
+            ("[Gmail]/Starred", vec![hc(), NameAttribute::Flagged]),
+        ];
+        let listed = entries
+            .iter()
+            .filter_map(|(name, attributes)| mailbox_from_list_parts(&account, name, Some("/"), attributes))
+            .collect();
+        let folders = settled_mailboxes(listed);
+        let role_of = |path: &str| folders.iter().find(|f| f.id == MailboxId::new(&account, path)).unwrap().role;
+        assert_eq!(role_of("INBOX"), MailboxRole::Inbox);
+        assert_eq!(role_of("Deleted Items"), MailboxRole::Custom);
+        assert_eq!(role_of("Sent"), MailboxRole::Custom);
+        assert_eq!(role_of("[Gmail]/All Mail"), MailboxRole::Archive);
+        assert_eq!(role_of("[Gmail]/Bin"), MailboxRole::Trash);
+        assert_eq!(role_of("[Gmail]/Sent Mail"), MailboxRole::Sent);
+        assert_eq!(role_of("[Gmail]/Starred"), MailboxRole::Custom);
+        for role in [MailboxRole::Sent, MailboxRole::Trash] {
+            assert_eq!(folders.iter().filter(|f| f.role == role).count(), 1, "{role:?}");
+        }
     }
 
     #[test]
@@ -9313,7 +9397,7 @@ mod tests {
     #[test]
     fn mailbox_from_list_parts_decodes_a_modified_utf7_display_name() {
         let account = AccountId("acc".into());
-        let m = mailbox_from_list_parts(&account, "Projects/Caf&AOk-", Some("/"), &[]).unwrap();
+        let (m, _) = mailbox_from_list_parts(&account, "Projects/Caf&AOk-", Some("/"), &[]).unwrap();
         assert_eq!(m.id, MailboxId::new(&account, "Projects/Caf&AOk-"), "the id keeps the wire path");
         assert_eq!(m.name, "Café");
     }

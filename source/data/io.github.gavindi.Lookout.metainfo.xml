@@ -75,6 +75,11 @@
     <color type="primary" scheme_preference="dark">#006cb7</color>
   </branding>
   <releases>
+    <release version="0.9.323" date="2026-12-11">
+      <description>
+        <p>Gmail accounts no longer show a second "Sent Items" or "Deleted Items" folder. Lookout now uses the folders your mail server marks as Sent, Deleted Items, Drafts, Junk and Archive, and guesses from a folder's name only when the server marks none. Your own labels with similar names, such as "Sent" or "Trash", keep their own names and are no longer used for sent mail or deleted messages. On Gmail, Archive now files mail in All Mail.</p>
+      </description>
+    </release>
     <release version="0.9.322" date="2026-12-11">
       <description>
         <p>After you delete a message with the keyboard, the arrow keys now carry on from the message highlighted in its place instead of jumping back to the top of the list. Deleting the last message in a list highlights the one before it.</p>
