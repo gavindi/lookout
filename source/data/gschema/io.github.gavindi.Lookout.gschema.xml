@@ -326,6 +326,11 @@
       <summary>Warn if a message looks like it is missing an attachment</summary>
       <description>Before sending, look for words like "attached" or "enclosure" in the subject and body; if the message has no attachments, ask whether to send it anyway.</description>
     </key>
+    <key name="mail-preview-office-attachments" type="b">
+      <default>true</default>
+      <summary>Preview Office documents</summary>
+      <description>Convert Word, Excel, PowerPoint and OpenDocument attachments to PDF with LibreOffice so they can be previewed in Lookout. Only offered when LibreOffice is installed and Lookout is not running in a Flatpak or Snap sandbox.</description>
+    </key>
     <key name="mail-internal-domains" type="as">
       <default>[]</default>
       <summary>Internal email domains</summary>

@@ -107,12 +107,15 @@ pub enum ScriptMessage {
         x: f64,
         y: f64,
     },
-    /// An attachment tile was clicked.
+    /// An attachment tile was clicked, or asked for its menu (right click,
+    /// Menu key or Shift+F10: `menu`). A click previews a previewable
+    /// attachment (item 7.3.5); otherwise the tile's menu opens.
     Attachment {
         card: usize,
         part: String,
         x: f64,
         y: f64,
+        menu: bool,
     },
     /// "Show blocked content" on a card.
     ShowBlocked(usize),
@@ -147,6 +150,7 @@ pub fn parse_script_message(json: &str) -> Option<ScriptMessage> {
             part: value.get("part")?.as_str()?.to_string(),
             x,
             y,
+            menu: value.get("menu").and_then(|v| v.as_bool()).unwrap_or(false),
         },
         "show-blocked" => ScriptMessage::ShowBlocked(card),
         "open-details" => ScriptMessage::OpenDetails(card),
@@ -396,7 +400,7 @@ pub fn card_extras_html(card: &Card) -> String {
         out.push_str("<div class=\"attachments\">");
         for tile in &card.attachments {
             out.push_str(&format!(
-                "<button type=\"button\" class=\"tile\" data-action=\"attachment\" data-part=\"{}\" title=\"Open or save {}\"><span class=\"tile-name\">{}</span><span class=\"tile-size\">{}</span></button>",
+                "<button type=\"button\" class=\"tile\" data-action=\"attachment\" data-part=\"{}\" title=\"Preview, open or save {}\"><span class=\"tile-name\">{}</span><span class=\"tile-size\">{}</span></button>",
                 escape_html(&tile.part_number),
                 escape_html(&tile.name),
                 escape_html(&tile.name),
@@ -779,7 +783,18 @@ mod tests {
                 card: 1,
                 part: "1.2".into(),
                 x: 1.0,
-                y: 2.0
+                y: 2.0,
+                menu: false,
+            })
+        );
+        assert_eq!(
+            parse_script_message(r#"{"action":"attachment","card":0,"part":"2","x":1,"y":2,"menu":true}"#),
+            Some(ScriptMessage::Attachment {
+                card: 0,
+                part: "2".into(),
+                x: 1.0,
+                y: 2.0,
+                menu: true,
             })
         );
         assert_eq!(parse_script_message(r#"{"action":"explode","card":1}"#), None);

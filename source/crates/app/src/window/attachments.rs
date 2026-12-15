@@ -119,7 +119,12 @@ pub(crate) fn rebuild_attachment_strip(state: &Rc<RefCell<UiState>>, reading_sta
         }
         strip.append(&header);
     }
+    // Preview (item 7.3.5): what this install can draw, and the message's
+    // parts for the preview's ◀ ▶.
+    let caps = crate::attachment_preview::preview_caps();
+    let all_parts: Rc<[BodyPart]> = parts.into();
     for part in attachments {
+        let previewable = crate::attachment_preview::kind::preview_kind(part, caps).is_some();
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         row.add_css_class("attachment-row");
         let icon = gtk::Image::from_icon_name("mail-attachment-symbolic");
@@ -131,7 +136,11 @@ pub(crate) fn rebuild_attachment_strip(state: &Rc<RefCell<UiState>>, reading_sta
         let menu_button = gtk::MenuButton::new();
         menu_button.set_icon_name("open-menu-symbolic");
         menu_button.add_css_class("flat");
-        menu_button.set_tooltip_text(Some("Save or open attachment"));
+        menu_button.set_tooltip_text(Some(if previewable { "Preview, open or save attachment" } else { "Save or open attachment" }));
+        if previewable {
+            row.set_tooltip_text(Some(&format!("Preview {name}")));
+            row.set_cursor_from_name(Some("pointer"));
+        }
         let popover = gtk::Popover::new();
         let items = gtk::Box::new(gtk::Orientation::Vertical, 0);
         items.set_margin_top(6);
@@ -147,6 +156,25 @@ pub(crate) fn rebuild_attachment_strip(state: &Rc<RefCell<UiState>>, reading_sta
         let save_item = gtk::Button::with_label("Save…");
         save_item.add_css_class("flat");
         save_item.set_halign(gtk::Align::Start);
+        if previewable {
+            let preview_item = gtk::Button::with_label("Preview");
+            preview_item.add_css_class("flat");
+            preview_item.set_halign(gtk::Align::Start);
+            let state = state.clone();
+            let mailbox = mailbox.clone();
+            let all_parts = all_parts.clone();
+            let part_number = part.part_number.clone();
+            // Anchored on the row, found from the item at click time: the
+            // item sits in the row's popover, so it can't hold the row.
+            let button = menu_button.downgrade();
+            preview_item.connect_clicked(move |item| {
+                crate::util::popdown_enclosing_popover(item);
+                if let Some(button) = button.upgrade() {
+                    show_attachment_preview(&state, &button, &mailbox, uid, &all_parts, &part_number);
+                }
+            });
+            items.append(&preview_item);
+        }
         items.append(&open_item);
         items.append(&open_with_item);
         items.append(&save_item);
@@ -168,23 +196,35 @@ pub(crate) fn rebuild_attachment_strip(state: &Rc<RefCell<UiState>>, reading_sta
             let Some(button) = button_for_open.upgrade() else { return };
             start_attachment_fetch(&state_for_open, &mailbox_for_open, uid, &part_for_open, &button, PendingAttachmentAction::Open);
         });
-        // Double-clicking the row is the same as choosing "Open".
+        // Clicking the row previews a previewable attachment (item 7.3.5);
+        // double-clicking any other is the same as choosing "Open". Clicks on
+        // the row's menu button are its own.
         let gesture_open = gtk::GestureClick::new();
         gesture_open.set_button(gtk::gdk::BUTTON_PRIMARY);
         let button_for_dclick = menu_button.clone();
         let state_for_dclick = state.clone();
         let mailbox_for_dclick = mailbox.clone();
         let part_for_dclick = part.clone();
-        gesture_open.connect_pressed(move |_, n_press, _, _| {
-            if n_press == 2 {
-                start_attachment_fetch(
+        let parts_for_click = all_parts.clone();
+        gesture_open.connect_pressed(move |gesture, n_press, x, y| {
+            let Some(row) = gesture.widget() else { return };
+            let on_menu_button = row
+                .pick(x, y, gtk::PickFlags::DEFAULT)
+                .is_some_and(|picked| picked.is_ancestor(&button_for_dclick) || picked == *button_for_dclick.upcast_ref::<gtk::Widget>());
+            if on_menu_button {
+                return;
+            }
+            match (previewable, n_press) {
+                (true, 1) => show_attachment_preview(&state_for_dclick, &row, &mailbox_for_dclick, uid, &parts_for_click, &part_for_dclick.part_number),
+                (false, 2) => start_attachment_fetch(
                     &state_for_dclick,
                     &mailbox_for_dclick,
                     uid,
                     &part_for_dclick,
                     &button_for_dclick,
                     PendingAttachmentAction::Open,
-                );
+                ),
+                _ => {}
             }
         });
         row.add_controller(gesture_open);
@@ -277,6 +317,153 @@ pub(crate) fn start_attachment_fetch(state: &Rc<RefCell<UiState>>, mailbox: &Mai
         }
         glib::ControlFlow::Break
     });
+}
+
+/// Opens the attachment preview (item 7.3) on `start_part` of the message
+/// `(mailbox, uid)`, over `anchor`'s window. ◀ ▶ step through the message's
+/// `is_attachment` parts in strip order. Bytes are fetched through the
+/// account session (`start_preview_fetch`); Open, Open With… and Save act on
+/// the bytes the dialog already holds.
+pub(crate) fn show_attachment_preview(state: &Rc<RefCell<UiState>>, anchor: &impl IsA<gtk::Widget>, mailbox: &MailboxId, uid: Uid, parts: &[BodyPart], start_part: &str) {
+    if let Some(preview) = build_attachment_preview(state, mailbox, uid, parts, start_part) {
+        preview.present(anchor);
+    }
+}
+
+/// The preview [`show_attachment_preview`] presents, wired to the account
+/// session and already fetching its first attachment; `None` when the
+/// message has no attachments.
+pub(crate) fn build_attachment_preview(
+    state: &Rc<RefCell<UiState>>,
+    mailbox: &MailboxId,
+    uid: Uid,
+    parts: &[BodyPart],
+    start_part: &str,
+) -> Option<crate::attachment_preview::dialog::AttachmentPreview> {
+    use crate::attachment_preview::dialog::{AttachmentPreview, PreviewCallbacks};
+    let items: Vec<BodyPart> = parts.iter().filter(|p| p.is_attachment).cloned().collect();
+    if items.is_empty() {
+        return None;
+    }
+    let start = items.iter().position(|p| p.part_number == start_part).unwrap_or(0);
+    let toast_overlay = || state.borrow().toast_overlay.clone();
+    let callbacks = PreviewCallbacks {
+        fetch: {
+            let state = state.clone();
+            let mailbox = mailbox.clone();
+            Box::new(move |preview, part| start_preview_fetch(&state, preview, &mailbox, uid, part))
+        },
+        open: {
+            let state = state.clone();
+            let toast_overlay = toast_overlay();
+            Box::new(move |widget, part, bytes| {
+                let (Some(window), Some(toast_overlay)) = (widget.root().and_downcast::<gtk::Window>(), toast_overlay.clone()) else {
+                    return;
+                };
+                let state = state.clone();
+                let part = part.clone();
+                glib::spawn_future_local(async move { open_attachment_temp(&window, &state, toast_overlay, &part, &bytes).await });
+            })
+        },
+        open_with: {
+            let state = state.clone();
+            let toast_overlay = toast_overlay();
+            Box::new(move |_, part, bytes| {
+                let Some(toast_overlay) = toast_overlay.clone() else { return };
+                let state = state.clone();
+                let part = part.clone();
+                glib::spawn_future_local(async move { open_attachment_with(&state, toast_overlay, &part, &bytes).await });
+            })
+        },
+        save: {
+            let toast_overlay = toast_overlay();
+            Box::new(move |widget, part, bytes| {
+                let (Some(window), Some(toast_overlay)) = (widget.root().and_downcast::<gtk::Window>(), toast_overlay.clone()) else {
+                    return;
+                };
+                let part = part.clone();
+                glib::spawn_future_local(async move { save_attachment_to_disk(&window, toast_overlay, &part, &bytes).await });
+            })
+        },
+        closed: {
+            let state = state.clone();
+            Box::new(move |preview| {
+                let closed = preview.downgrade();
+                state.borrow_mut().pending_previews.retain(|p| !p.preview.ptr_eq(&closed));
+            })
+        },
+    };
+    Some(AttachmentPreview::new(items, start, crate::attachment_preview::preview_caps(), callbacks))
+}
+
+/// Asks the account session for `part`'s bytes on behalf of `preview`
+/// (item 7.3.4), recording the request in `UiState::pending_previews` and
+/// arming the same 60-second backstop as the row actions. A disconnected
+/// account fails the preview at once.
+pub(crate) fn start_preview_fetch(state: &Rc<RefCell<UiState>>, preview: &crate::attachment_preview::dialog::AttachmentPreview, mailbox: &MailboxId, uid: Uid, part: &BodyPart) {
+    let cmd_tx = mailbox_account_id(mailbox).and_then(|id| state.borrow().accounts.get(&id).map(|h| h.interactive_cmd_tx.clone()));
+    let Some(cmd_tx) = cmd_tx else {
+        preview.fail(&part.part_number, "This account isn't connected");
+        return;
+    };
+    let weak = preview.downgrade();
+    {
+        let mut st = state.borrow_mut();
+        // One request per preview: stepping on replaces the last one.
+        st.pending_previews.retain(|p| !p.preview.ptr_eq(&weak) && p.preview.upgrade().is_some());
+        st.pending_previews.push(PendingPreview {
+            mailbox: mailbox.clone(),
+            uid,
+            part_number: part.part_number.clone(),
+            preview: weak.clone(),
+        });
+    }
+    tracing::debug!(?mailbox, uid = uid.0, part = %part.part_number, "attachment preview: dispatching to account actor");
+    let _ = cmd_tx.send_blocking(AccountCommand::FetchAttachment {
+        mailbox: mailbox.clone(),
+        uid,
+        part: part.clone(),
+    });
+    let timeout_state = state.clone();
+    let timeout_mailbox = mailbox.clone();
+    let timeout_part = part.part_number.clone();
+    glib::timeout_add_local(std::time::Duration::from_millis(ATTACHMENT_FETCH_TIMEOUT_MS), move || {
+        let timed_out = {
+            let mut st = timeout_state.borrow_mut();
+            let before = st.pending_previews.len();
+            st.pending_previews
+                .retain(|p| !(p.preview.ptr_eq(&weak) && p.mailbox == timeout_mailbox && p.uid == uid && p.part_number == timeout_part));
+            st.pending_previews.len() != before
+        };
+        if timed_out {
+            if let Some(preview) = weak.upgrade() {
+                preview.fail(&timeout_part, "Attachment fetch timed out");
+            }
+        }
+        glib::ControlFlow::Break
+    });
+}
+
+/// Hands a fetched part, or its failure, to every preview waiting on it
+/// (item 7.3.4), and forgets those requests along with any whose dialog has
+/// gone. The bytes are not consumed: a row action or a "Save all" run may
+/// want the same part.
+pub(crate) fn resolve_preview_fetch(state: &Rc<RefCell<UiState>>, mailbox: &MailboxId, uid: Uid, part_number: &str, outcome: Result<&[u8], &str>) {
+    let waiting: Vec<PendingPreview> = {
+        let mut st = state.borrow_mut();
+        let (waiting, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut st.pending_previews)
+            .into_iter()
+            .partition(|p| p.mailbox == *mailbox && p.uid == uid && p.part_number == part_number);
+        st.pending_previews = rest.into_iter().filter(|p| p.preview.upgrade().is_some()).collect();
+        waiting
+    };
+    for pending in waiting {
+        let Some(preview) = pending.preview.upgrade() else { continue };
+        match outcome {
+            Ok(bytes) => preview.deliver(part_number, bytes.to_vec()),
+            Err(message) => preview.fail(part_number, message),
+        }
+    }
 }
 
 /// Picks a save name for `part` that doesn't collide with a name already in
@@ -597,7 +784,7 @@ pub(crate) fn start_raw_message_export(message_list: &MessageListModel, state: &
 /// `FileDialog`, which goes through the XDG portal in sandboxed runs) and
 /// writes the fetched attachment bytes there. The dialog is cancellable by
 /// design; a write failure surfaces as a toast.
-pub(crate) async fn save_attachment_to_disk(window: &adw::ApplicationWindow, toast_overlay: adw::ToastOverlay, part: &BodyPart, bytes: &[u8]) {
+pub(crate) async fn save_attachment_to_disk(window: &impl IsA<gtk::Window>, toast_overlay: adw::ToastOverlay, part: &BodyPart, bytes: &[u8]) {
     let dialog = gtk::FileDialog::builder().title("Save attachment").initial_name(attachment_display_name(part)).build();
     let Ok(file) = dialog.save_future(Some(window)).await else { return };
     let result = file
@@ -663,6 +850,17 @@ pub(crate) fn eml_suggested_name(summary: &EmailSummary) -> String {
 /// "Save as .eml…".
 pub(crate) const MESSAGE_SOURCE_DISPLAY_CAP: usize = 4 * 1024 * 1024;
 
+/// The extension of the attachment's own filename, lowercased, when it's a
+/// clean alphanumeric token of at most 8 characters; `None` otherwise.
+pub(crate) fn attachment_filename_extension(part: &BodyPart) -> Option<String> {
+    part.filename
+        .as_deref()
+        .and_then(|f| std::path::Path::new(f).extension())
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .filter(|ext| !ext.is_empty() && ext.len() <= 8 && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
 /// A safe file extension for an attachment's temporary copy, so the system's
 /// default handler can recognize the file type: the filename's own extension
 /// when it's a clean alphanumeric token (≤ 8 chars), else a content-type map,
@@ -670,14 +868,7 @@ pub(crate) const MESSAGE_SOURCE_DISPLAY_CAP: usize = 4 * 1024 * 1024;
 /// `application/vnd.foo` → `vnd` is rejected for containing `-`, so it falls
 /// through to `bin`).
 pub(crate) fn attachment_extension(part: &BodyPart) -> String {
-    let from_filename = part
-        .filename
-        .as_deref()
-        .and_then(|f| std::path::Path::new(f).extension())
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .filter(|ext| !ext.is_empty() && ext.len() <= 8 && ext.chars().all(|c| c.is_ascii_alphanumeric()));
-    if let Some(ext) = from_filename {
+    if let Some(ext) = attachment_filename_extension(part) {
         return ext;
     }
     let subtype = part.content_type.split('/').nth(1).unwrap_or("");
@@ -756,7 +947,7 @@ pub(crate) fn discard_temp_attachment(state: &Rc<RefCell<UiState>>, path: &PathB
 /// XDG portal and lets the portal decide. The temp file is registered in
 /// `UiState::temp_attachment_files` and deleted when Lookout exits; a write
 /// or launch failure toasts and cleans up immediately.
-pub(crate) async fn open_attachment_temp(window: &adw::ApplicationWindow, state: &Rc<RefCell<UiState>>, toast_overlay: adw::ToastOverlay, part: &BodyPart, bytes: &[u8]) {
+pub(crate) async fn open_attachment_temp(window: &impl IsA<gtk::Window>, state: &Rc<RefCell<UiState>>, toast_overlay: adw::ToastOverlay, part: &BodyPart, bytes: &[u8]) {
     let path = match materialize_temp_attachment(state, part, bytes) {
         Ok(path) => path,
         Err(e) => {

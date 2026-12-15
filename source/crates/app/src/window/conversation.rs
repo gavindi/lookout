@@ -669,15 +669,22 @@ pub(crate) fn handle_conversation_message(ctx: &ConversationContext, ui: &Rc<Con
             let Some(summary) = conversation_card_summary(state, card) else { return };
             open_message_menu(&ctx.menu, ui.web_view.upcast_ref(), Some((x, y)), MessageMenuTarget::Message(Box::new(summary)));
         }
-        ScriptMessage::Attachment { card, part, x, y } => {
+        ScriptMessage::Attachment { card, part, x, y, menu } => {
             let Some(summary) = conversation_card_summary(state, card) else { return };
             let body = state.borrow_mut().body_cache.get(&summary.mailbox, &summary.uid);
             let parts: Vec<BodyPart> = match &body {
                 Some(body) => body.parts.clone(),
                 None => summary.structure.clone().unwrap_or_default(),
             };
-            let Some(part) = parts.into_iter().find(|p| p.part_number == part) else { return };
-            present_conversation_attachment_menu(state, ui, &summary, part, x, y);
+            let Some(part) = parts.iter().find(|p| p.part_number == part).cloned() else { return };
+            // A click previews what can be previewed (item 7.3.5); anything
+            // else, and an explicit menu request, gets the tile's menu.
+            let previewable = crate::attachment_preview::kind::preview_kind(&part, crate::attachment_preview::preview_caps()).is_some();
+            if previewable && !menu {
+                show_attachment_preview(state, &ui.web_view, &summary.mailbox, summary.uid, &parts, &part.part_number);
+            } else {
+                present_conversation_attachment_menu(state, ui, &summary, &parts, part, previewable, x, y);
+            }
         }
         ScriptMessage::ShowBlocked(index) => {
             let Some(summary) = conversation_card_summary(state, index) else { return };
@@ -735,9 +742,20 @@ pub(crate) fn show_conversation_message_alone(ctx: &ConversationContext, ui: &Rc
     }
 }
 
-/// The Open / Open With… / Save… menu for an attachment tile on a card,
-/// pointing at the tile.
-pub(crate) fn present_conversation_attachment_menu(state: &Rc<RefCell<UiState>>, ui: &Rc<ConversationUi>, summary: &EmailSummary, part: BodyPart, x: f64, y: f64) {
+/// The Preview / Open / Open With… / Save… menu for an attachment tile on a
+/// card, pointing at the tile. Preview (item 7.3.5) is offered when
+/// `previewable`, stepping through the card's `parts`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn present_conversation_attachment_menu(
+    state: &Rc<RefCell<UiState>>,
+    ui: &Rc<ConversationUi>,
+    summary: &EmailSummary,
+    parts: &[BodyPart],
+    part: BodyPart,
+    previewable: bool,
+    x: f64,
+    y: f64,
+) {
     // The fetch disables a button while it runs; a tile has none, so it
     // gets a stand-in that nothing shows.
     let stand_in = gtk::MenuButton::new();
@@ -750,6 +768,25 @@ pub(crate) fn present_conversation_attachment_menu(state: &Rc<RefCell<UiState>>,
     items.set_margin_bottom(6);
     items.set_margin_start(6);
     items.set_margin_end(6);
+    if previewable {
+        let item = gtk::Button::with_label("Preview");
+        item.add_css_class("flat");
+        item.set_halign(gtk::Align::Start);
+        let state = state.clone();
+        let mailbox = summary.mailbox.clone();
+        let uid = summary.uid;
+        let parts = parts.to_vec();
+        let part_number = part.part_number.clone();
+        // Weak: the popover the item sits in is the WebView's child.
+        let anchor = ui.web_view.downgrade();
+        item.connect_clicked(move |item| {
+            crate::util::popdown_enclosing_popover(item);
+            if let Some(anchor) = anchor.upgrade() {
+                show_attachment_preview(&state, &anchor, &mailbox, uid, &parts, &part_number);
+            }
+        });
+        items.append(&item);
+    }
     for (label, action) in [
         ("Open", PendingAttachmentAction::Open),
         ("Open With…", PendingAttachmentAction::OpenWith),

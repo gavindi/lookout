@@ -2226,6 +2226,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
 name = "libsqlite3-sys"
 version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2259,7 +2269,7 @@ dependencies = [
 
 [[package]]
 name = "lookout-app"
-version = "0.9.324"
+version = "0.9.325"
 dependencies = [
  "async-channel 2.5.0",
  "async-trait",
@@ -2273,6 +2283,7 @@ dependencies = [
  "ksni",
  "ldap3",
  "libadwaita",
+ "libloading",
  "lookout-core",
  "lookout-dav",
  "lookout-eds",
@@ -2297,7 +2308,7 @@ dependencies = [
 
 [[package]]
 name = "lookout-core"
-version = "0.9.324"
+version = "0.9.325"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2309,7 +2320,7 @@ dependencies = [
 
 [[package]]
 name = "lookout-dav"
-version = "0.9.324"
+version = "0.9.325"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
@@ -2334,7 +2345,7 @@ dependencies = [
 
 [[package]]
 name = "lookout-eds"
-version = "0.9.324"
+version = "0.9.325"
 dependencies = [
  "lookout-core",
  "thiserror 2.0.19",
@@ -2345,7 +2356,7 @@ dependencies = [
 
 [[package]]
 name = "lookout-goa"
-version = "0.9.324"
+version = "0.9.325"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2358,7 +2369,7 @@ dependencies = [
 
 [[package]]
 name = "lookout-graph"
-version = "0.9.324"
+version = "0.9.325"
 dependencies = [
  "async-channel 2.5.0",
  "async-trait",
@@ -2378,7 +2389,7 @@ dependencies = [
 
 [[package]]
 name = "lookout-mail"
-version = "0.9.324"
+version = "0.9.325"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",

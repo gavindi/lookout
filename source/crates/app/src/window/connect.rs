@@ -1020,6 +1020,11 @@ pub(crate) fn spawn_account_event_loop(
                             let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from(&bytes));
                             cid_request.finish(&stream, bytes.len() as i64, Some(&part.content_type));
                         }
+                        // An attachment preview (item 7.3.4) waiting on this
+                        // part. Keyed on its dialog being alive, not on the
+                        // message being on screen, and the bytes stay here for
+                        // a row action or batch wanting the same part.
+                        resolve_preview_fetch(&state, &mailbox, uid, &part.part_number, Ok(&bytes));
                         // An attachment part's bytes arrived. Only act if they
                         // belong to the message currently on the reading pane and
                         // to the outstanding row action - a response that lands
@@ -1082,6 +1087,7 @@ pub(crate) fn spawn_account_event_loop(
                         part_number,
                         message,
                     } => {
+                        resolve_preview_fetch(&state, &mailbox, uid, &part_number, Err(&message));
                         // The session couldn't produce this attachment's bytes.
                         // Restore the row's button if this is still the outstanding
                         // request and tell the user what went wrong - never leave

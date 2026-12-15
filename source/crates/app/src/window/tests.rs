@@ -838,6 +838,7 @@ fn test_state(accounts: Vec<(AccountId, Vec<Mailbox>)>) -> Rc<RefCell<UiState>> 
         body_fetch_error: None,
         body_fetch_generation: 0,
         pending_attachment: None,
+        pending_previews: Vec::new(),
         pending_attachment_batch: None,
         pending_raw_message: None,
         pending_report_phishing: None,
@@ -3601,4 +3602,144 @@ fn contact_photos_are_decoded_to_avatar_size() {
         uri: Some("https://example.com/me.jpg".to_string()),
     };
     assert!(contact_photo_texture(&remote).is_none(), "a URI-only photo isn't fetched");
+}
+
+/// The preview's fetches go to the account's interactive channel and are
+/// answered through `resolve_preview_fetch` (item 7.3.4): bytes for the part
+/// on screen are shown, a failure lands on the status page, and closing the
+/// dialog forgets its request.
+#[test]
+fn attachment_preview_fetches_through_the_account_and_is_answered() {
+    if !crate::gtk_test::gtk_ready() {
+        return;
+    }
+    let account_id = AccountId("acc".into());
+    let inbox = MailboxId("acc:INBOX".into());
+    let state = test_state(vec![(account_id.clone(), Vec::new())]);
+    let (interactive_tx, interactive_rx) = async_channel::unbounded();
+    state.borrow_mut().accounts.get_mut(&account_id).unwrap().interactive_cmd_tx = interactive_tx;
+    let mut body_text = attachment_with_type("1", None, "text/plain");
+    body_text.is_attachment = false;
+    let parts = vec![
+        body_text,
+        attachment_with_type("2", Some("notes.txt"), "text/plain"),
+        attachment_with_type("3", Some("log.txt"), "text/plain"),
+    ];
+
+    let preview = build_attachment_preview(&state, &inbox, Uid(7), &parts, "3").expect("a preview");
+    // It opens on the clicked attachment and asks the account for it.
+    assert_eq!(preview.current_part().part_number, "3");
+    match interactive_rx.try_recv() {
+        Ok(AccountCommand::FetchAttachment { mailbox, uid, part }) => assert_eq!((mailbox, uid, part.part_number.as_str()), (inbox.clone(), Uid(7), "3")),
+        other => panic!("expected FetchAttachment, got {other:?}"),
+    }
+    assert_eq!(state.borrow().pending_previews.len(), 1);
+
+    // Bytes for another message, or another part, are not this preview's.
+    resolve_preview_fetch(&state, &inbox, Uid(8), "3", Ok(b"other message"));
+    resolve_preview_fetch(&state, &inbox, Uid(7), "2", Ok(b"other part"));
+    assert_eq!(preview.visible_page().as_deref(), Some("loading"));
+    assert_eq!(state.borrow().pending_previews.len(), 1);
+
+    resolve_preview_fetch(&state, &inbox, Uid(7), "3", Ok(b"the log"));
+    assert_eq!(preview.visible_page().as_deref(), Some("text"));
+    assert_eq!(preview.shown_text(), "the log");
+    assert!(state.borrow().pending_previews.is_empty(), "an answered request is forgotten");
+
+    // Stepping back fetches the other attachment; a failure is shown.
+    preview.dialog().activate_action("preview.previous", None).expect("the previous action");
+    assert!(matches!(interactive_rx.try_recv(), Ok(AccountCommand::FetchAttachment { part, .. }) if part.part_number == "2"));
+    resolve_preview_fetch(&state, &inbox, Uid(7), "2", Err("The server said no"));
+    assert_eq!(preview.visible_page().as_deref(), Some("status"));
+    assert_eq!(preview.status_title(), "Couldn't load the attachment");
+
+    // Stepping on while a fetch is pending, then closing, leaves nothing behind.
+    preview.dialog().activate_action("preview.next", None).expect("the next action");
+    assert_eq!(state.borrow().pending_previews.len(), 0, "part 3's bytes are kept, so nothing is fetched");
+    preview.dialog().activate_action("preview.previous", None).expect("the previous action");
+    assert_eq!(state.borrow().pending_previews.len(), 1);
+    // `closed` only fires for a presented dialog, as it always is in the app.
+    let window = adw::Window::new();
+    preview.present(&window);
+    preview.dialog().force_close();
+    assert!(state.borrow().pending_previews.is_empty(), "closing forgets the request");
+    window.destroy();
+
+    // A message with no attachments has nothing to preview.
+    assert!(build_attachment_preview(&state, &inbox, Uid(7), &parts[..1], "1").is_none());
+}
+
+/// A preview on a disconnected account fails at once rather than spinning
+/// until the 60-second backstop.
+#[test]
+fn attachment_preview_on_a_disconnected_account_fails_at_once() {
+    if !crate::gtk_test::gtk_ready() {
+        return;
+    }
+    let state = test_state(Vec::new());
+    let parts = vec![attachment_with_type("2", Some("notes.txt"), "text/plain")];
+    let preview = build_attachment_preview(&state, &MailboxId("gone:INBOX".into()), Uid(1), &parts, "2").expect("a preview");
+    assert_eq!(preview.visible_page().as_deref(), Some("status"));
+    assert_eq!(preview.status_title(), "Couldn't load the attachment");
+    assert!(state.borrow().pending_previews.is_empty());
+}
+
+/// The attachment strip offers Preview first, and only for an attachment
+/// this install can draw (item 7.3.5); choosing it opens a preview that
+/// fetches through the account, and closing the window releases it.
+#[test]
+fn attachment_strip_offers_preview_for_previewable_attachments() {
+    if !crate::gtk_test::gtk_ready() {
+        return;
+    }
+    let account_id = AccountId("acc".into());
+    let inbox = MailboxId("acc:INBOX".into());
+    let state = test_state(vec![(account_id.clone(), Vec::new())]);
+    let (interactive_tx, interactive_rx) = async_channel::unbounded();
+    state.borrow_mut().accounts.get_mut(&account_id).unwrap().interactive_cmd_tx = interactive_tx;
+
+    // The reading pane's shape: a "message" page holding the "attachments" strip.
+    let reading_stack = gtk::Stack::new();
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let strip = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    strip.set_widget_name("attachments");
+    page.append(&strip);
+    reading_stack.add_named(&page, Some("message"));
+    let window = adw::Window::new();
+    window.set_content(Some(&reading_stack));
+    window.present();
+
+    let mut body_text = attachment_with_type("1", None, "text/plain");
+    body_text.is_attachment = false;
+    let parts = vec![
+        body_text,
+        attachment_with_type("2", Some("notes.txt"), "text/plain"),
+        attachment_with_type("3", Some("bundle.zip"), "application/zip"),
+    ];
+    rebuild_attachment_strip(&state, &reading_stack, &inbox, Uid(7), &parts);
+
+    // The strip: the "2 attachments" header, then one row per attachment.
+    let rows: Vec<gtk::Widget> = std::iter::successors(strip.first_child(), |w| w.next_sibling()).skip(1).collect();
+    assert_eq!(rows.len(), 2);
+    let menu_items = |row: &gtk::Widget| -> Vec<gtk::Button> {
+        let button = row.last_child().and_downcast::<gtk::MenuButton>().expect("the row's menu button");
+        let items = button.popover().and_then(|p| p.child()).expect("the menu's items");
+        std::iter::successors(items.first_child(), |w| w.next_sibling())
+            .filter_map(|w| w.downcast::<gtk::Button>().ok())
+            .collect()
+    };
+    let labels = |row: &gtk::Widget| -> Vec<String> { menu_items(row).iter().filter_map(|b| b.label()).map(|l| l.to_string()).collect() };
+    assert_eq!(labels(&rows[0]), ["Preview", "Open", "Open With…", "Save…"]);
+    assert_eq!(rows[0].tooltip_text().as_deref(), Some("Preview notes.txt"));
+    assert_eq!(labels(&rows[1]), ["Open", "Open With…", "Save…"]);
+    assert_eq!(rows[1].tooltip_text(), None);
+
+    // Preview opens on that attachment and asks the account for it.
+    menu_items(&rows[0])[0].emit_clicked();
+    assert!(matches!(interactive_rx.try_recv(), Ok(AccountCommand::FetchAttachment { uid: Uid(7), part, .. }) if part.part_number == "2"));
+    assert_eq!(state.borrow().pending_previews.len(), 1);
+
+    // Closing the window under the open preview releases it.
+    window.destroy();
+    assert!(state.borrow().pending_previews.is_empty());
 }

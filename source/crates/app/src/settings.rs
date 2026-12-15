@@ -178,6 +178,10 @@ pub const MAIL_UNDO_SEND_SECONDS: &str = "mail-undo-send-seconds";
 /// whether sending a message whose subject or body mentions an attachment, but
 /// which has none, prompts first (item 1.19 / C-16).
 pub const MAIL_WARN_NO_ATTACHMENT: &str = "mail-warn-no-attachment";
+/// Config → Mail → "Preview Office documents": whether attachment preview
+/// converts Office files to PDF with LibreOffice (item 7.3.6). Mirrored in
+/// memory; see [`preview_office_attachments`].
+pub const MAIL_PREVIEW_OFFICE_ATTACHMENTS: &str = "mail-preview-office-attachments";
 /// Config → Mail → "Rules": master switch for the rules engine (item 2.5 /
 /// M-14). Off pauses every client- and server-side rule without deleting it.
 pub const MAIL_RULES_ENABLED: &str = "mail-rules-enabled";
@@ -345,6 +349,22 @@ pub fn set_use_server_folder_names(value: bool) {
     USE_SERVER_FOLDER_NAMES.store(value, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The "Preview Office documents" preference (item 7.3.6), mirrored in memory
+/// so attachment rows can ask whether an Office file is previewable without
+/// a settings store. Loaded at startup and updated by the Config switch.
+static PREVIEW_OFFICE_ATTACHMENTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether Office attachments may be converted with LibreOffice for preview.
+pub fn preview_office_attachments() -> bool {
+    PREVIEW_OFFICE_ATTACHMENTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sets the in-memory mirror of the "Preview Office documents" preference;
+/// the caller persists it to GSettings separately.
+pub fn set_preview_office_attachments(value: bool) {
+    PREVIEW_OFFICE_ATTACHMENTS.store(value, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The name to show for an already-loaded mailbox, honouring the "Use server
 /// folder names" preference (UX-03).
 pub fn folder_display_name(mailbox: &lookout_core::Mailbox) -> String {
@@ -415,6 +435,7 @@ fn defaults() -> HashMap<&'static str, Value> {
     map.insert(MARK_AS_READ_DELAY, Value::Int(5));
     map.insert(MAIL_UNDO_SEND_SECONDS, Value::Int(5));
     map.insert(MAIL_WARN_NO_ATTACHMENT, Value::Bool(true));
+    map.insert(MAIL_PREVIEW_OFFICE_ATTACHMENTS, Value::Bool(true));
     map.insert(MAIL_RULES_ENABLED, Value::Bool(true));
     map.insert(CALENDAR_ALERTS_ENABLED, Value::Bool(true));
     map.insert(CALENDAR_WEEK_START, Value::Int(0));

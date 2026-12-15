@@ -16,6 +16,12 @@ The E0.1 spike confirmed on the host and inside a Flatpak with this permission t
 
 No `--talk-name=org.freedesktop.secrets` permission is granted yet. E3.3 will therefore have to fall back to asking for the password in the Flatpak build; adding the keyring permission is a separate decision for when E3.3 is implemented.
 
+## Poppler (attachment preview)
+
+PDF attachment preview (OUTLOOK_PARITY item 7.3) loads `libpoppler-glib.so.8` at runtime, and the GNOME runtime doesn't ship Poppler (checked against 48, 50 and 51). So the manifest builds it as the `poppler` module, preceded by `poppler-data` (CJK and other encodings), both pinned by SHA-256 to the release tarballs on poppler.freedesktop.org. Only the GLib wrapper is built. Qt, the C++ wrapper, the command-line utils, introspection, the test programs and the NSS/gpgme signature backends are off, and Boost, curl and TIFF aren't needed. Everything else Poppler uses (cairo, freetype, fontconfig, lcms2, openjpeg, libjpeg, libpng, brotli, harfbuzz) comes from the runtime. Without the module, Lookout still runs, just without PDF preview.
+
+Office document preview is never offered in the Flatpak: it would have to start the host's LibreOffice, which needs `flatpak-spawn --host`, a sandbox escape.
+
 ## What's generated
 
 1. **`cargo-sources.json`** - Flatpak builds offline, so every crate dependency needs to be pre-vendored and checksummed. CI generates it from the tracked `source/Cargo.lock` with Flathub's [`flatpak-cargo-generator.py`](https://github.com/flatpak/flatpak-builder-tools/tree/master/cargo) (`build.yaml`'s flatpak job), the same way it's done locally:

@@ -63,6 +63,76 @@ pub fn cover_size(width: i32, height: i32, target: (i32, i32)) -> (i32, i32) {
     (((f64::from(width) * scale).round() as i32).max(1), ((f64::from(height) * scale).round() as i32).max(1))
 }
 
+/// The size an image of `width` x `height` decodes to so that it fits inside
+/// `max` keeping its aspect ratio: scaled down to fit, never scaled up
+/// (attachment preview, item 7.3.3).
+pub fn fit_size(width: i32, height: i32, max: (i32, i32)) -> (i32, i32) {
+    if width <= 0 || height <= 0 || max.0 <= 0 || max.1 <= 0 {
+        return (width, height);
+    }
+    let scale = (f64::from(max.0) / f64::from(width)).min(f64::from(max.1) / f64::from(height));
+    if scale >= 1.0 {
+        return (width, height);
+    }
+    (((f64::from(width) * scale).round() as i32).max(1), ((f64::from(height) * scale).round() as i32).max(1))
+}
+
+/// Decoded pixels that can cross threads (a `Pixbuf` can't), so an image
+/// decodes off the GTK thread and becomes a texture on it.
+pub struct DecodedImage {
+    pub width: i32,
+    pub height: i32,
+    stride: usize,
+    has_alpha: bool,
+    pixels: glib::Bytes,
+}
+
+impl DecodedImage {
+    /// The image as a texture (GTK thread).
+    pub fn into_texture(self) -> gtk::gdk::Texture {
+        let format = if self.has_alpha {
+            gtk::gdk::MemoryFormat::R8g8b8a8
+        } else {
+            gtk::gdk::MemoryFormat::R8g8b8
+        };
+        gtk::gdk::MemoryTexture::new(self.width, self.height, format, &self.pixels, self.stride).upcast()
+    }
+}
+
+/// [`decode_pixbuf_to_fit`], returning pixels that can leave the decoding
+/// thread.
+pub fn decode_image_to_fit(bytes: &[u8], max: (i32, i32)) -> Result<DecodedImage, glib::Error> {
+    let pixbuf = decode_pixbuf_to_fit(bytes, max)?;
+    Ok(DecodedImage {
+        width: pixbuf.width(),
+        height: pixbuf.height(),
+        stride: usize::try_from(pixbuf.rowstride()).unwrap_or(0),
+        has_alpha: pixbuf.has_alpha(),
+        pixels: pixbuf.read_pixel_bytes(),
+    })
+}
+
+/// Decodes `bytes` no larger than fits inside `max` (see [`fit_size`]). Unlike
+/// [`decode_for_display`] there is no full-size fallback: an attachment is
+/// untrusted, and decoding it at whatever size it declares is exactly what
+/// the bound is for.
+pub fn decode_pixbuf_to_fit(bytes: &[u8], max: (i32, i32)) -> Result<gtk::gdk_pixbuf::Pixbuf, glib::Error> {
+    let loader = gtk::gdk_pixbuf::PixbufLoader::new();
+    loader.connect_size_prepared(move |loader, width, height| {
+        let (w, h) = fit_size(width, height, max);
+        if (w, h) != (width, height) {
+            loader.set_size(w, h);
+        }
+    });
+    let written = loader.write(bytes);
+    let closed = loader.close();
+    written?;
+    closed?;
+    loader
+        .pixbuf()
+        .ok_or_else(|| glib::Error::new(gtk::gdk_pixbuf::PixbufError::CorruptImage, "the image has no pixels"))
+}
+
 /// Decodes a background image no larger than it takes to cover `target`
 /// (see [`cover_size`]), instead of at its full size: the bundled 4000 x 3250
 /// artwork alone took 37 MB decoded (MEMORY_OPTIMISATION1.md, "Per-account
@@ -165,6 +235,33 @@ mod tests {
         // Already smaller than the target: kept as is.
         assert_eq!(cover_size(640, 480, (1920, 1080)), (640, 480));
         assert_eq!(cover_size(0, 0, (1920, 1080)), (0, 0));
+    }
+
+    #[test]
+    fn fit_size_bounds_and_never_upscales() {
+        // Wide image: the width is the tighter side.
+        assert_eq!(fit_size(4000, 2000, (1000, 1000)), (1000, 500));
+        // Tall image: the height is.
+        assert_eq!(fit_size(2000, 4000, (1000, 1000)), (500, 1000));
+        // Already inside: kept as is.
+        assert_eq!(fit_size(640, 480, (1920, 1080)), (640, 480));
+        // A sliver keeps at least one pixel.
+        assert_eq!(fit_size(100_000, 1, (1000, 1000)), (1000, 1));
+        assert_eq!(fit_size(0, 0, (1920, 1080)), (0, 0));
+    }
+
+    /// An oversized image decodes no larger than the bound; bytes that
+    /// aren't an image are an error, with no full-size fallback.
+    #[test]
+    fn attachment_images_decode_within_the_bound() {
+        let pixbuf = gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 400, 100).expect("pixbuf");
+        pixbuf.fill(0x3584e4ff);
+        let png = pixbuf.save_to_bufferv("png", &[]).expect("png");
+        let decoded = decode_pixbuf_to_fit(&png, (200, 200)).expect("decodes");
+        assert_eq!((decoded.width(), decoded.height()), (200, 50));
+        let small = decode_pixbuf_to_fit(&png, (4000, 4000)).expect("decodes");
+        assert_eq!((small.width(), small.height()), (400, 100));
+        assert!(decode_pixbuf_to_fit(b"not an image", (200, 200)).is_err());
     }
 
     /// The bundled background is decoded to cover the target rather than at

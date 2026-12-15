@@ -60,6 +60,11 @@ ksni = "0.3"
 # shares the reqwest/rustls stack the rest of the app already builds.
 ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-aws-lc-rs"] }
 
+# PDF attachment preview (item 7.3.2 / M-32): poppler-glib is dlopened at
+# runtime instead of linked, so it stays optional - without it PDF preview is
+# simply not offered (OUTLOOK_PARITY §10, degrade softly).
+libloading = "0.8"
+
 [dev-dependencies]
 # HTTP-level tests for the Graph directory provider (item 4.7.3), the same
 # fake-Graph-server approach `lookout-graph`'s own transport tests use.
@@ -73,7 +78,13 @@ license-file = ["../../../LICENSE", "0"]
 depends = "libgtk-4-1 (>= 4.14), libadwaita-1-0 (>= 1.5), libwebkitgtk-6.0-4, libglib2.0-0"
 # Optional: enables EDS address-book search and the desktop calendar mirror.
 # Lookout still runs without EDS, so this must never become a hard dependency.
-recommends = "evolution-data-server"
+# Poppler enables PDF attachment preview (item 7.3); it is dlopened, never
+# linked, so it too stays a recommendation. `libpoppler-glib8t64` is the
+# post-64-bit-time name (Ubuntu 24.04+, Debian 13+), `libpoppler-glib8` the
+# older one.
+recommends = "evolution-data-server, libpoppler-glib8t64 | libpoppler-glib8"
+# LibreOffice lets attachment preview show Office documents (item 7.3.6).
+suggests = "libreoffice-core"
 section = "mail"
 priority = "optional"
 assets = [
@@ -105,3 +116,12 @@ gtk4 = ">= 4.14"
 libadwaita = ">= 1.5"
 "webkitgtk6.0" = "*"
 glib2 = "*"
+
+# PDF attachment preview (item 7.3): poppler-glib is dlopened, so rpm's
+# automatic shared-library dependencies never pick it up.
+[package.metadata.generate-rpm.recommends]
+poppler-glib = "*"
+
+# Office document preview (item 7.3.6) converts with LibreOffice.
+[package.metadata.generate-rpm.suggests]
+libreoffice-core = "*"

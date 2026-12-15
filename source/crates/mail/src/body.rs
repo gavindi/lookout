@@ -950,7 +950,32 @@ pub fn transfer_part_bytes(part: &BodyPart, bytes: &[u8]) -> Vec<u8> {
     }
 }
 
-/// RFC 2045 quoted-printable decoder: `=XX` hex escapes become a byte, and a
+/// Decodes a text attachment's content bytes (already transfer-decoded, as
+/// `transfer_part_bytes` returns them) into a string for display (attachment
+/// preview, item 7.3.3). A byte-order mark decides first (UTF-8 or UTF-16,
+/// stripped from the result), then the part's declared `charset` when
+/// `mail_parser` knows it, then UTF-8 with invalid sequences replaced.
+pub fn decode_text_attachment(charset: Option<&str>, bytes: &[u8]) -> String {
+    use mail_parser::decoders::charsets::map::charset_decoder;
+    if let Some(rest) = bytes.strip_prefix(b"\xEF\xBB\xBF") {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    if bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF") {
+        if let Some(decode) = charset_decoder(b"utf-16") {
+            return decode(bytes).trim_start_matches('\u{feff}').to_string();
+        }
+    }
+    let charset = charset.map(str::trim).filter(|c| !c.is_empty());
+    match charset {
+        Some(c) if !c.eq_ignore_ascii_case("utf-8") && !c.eq_ignore_ascii_case("us-ascii") => match charset_decoder(c.as_bytes()) {
+            Some(decode) => decode(bytes),
+            None => String::from_utf8_lossy(bytes).into_owned(),
+        },
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// RFC 2045 quoted-printable decoder:`=XX` hex escapes become a byte, and a
 /// trailing `=` before a line break is a *soft* break that encodes nothing
 /// (it exists only to keep encoded lines short and is dropped). Anything that
 /// isn't a well-formed escape is passed through literally.
@@ -1744,6 +1769,22 @@ mod tests {
             size: 0,
             is_attachment: true,
         }
+    }
+
+    /// Text attachment preview (item 7.3.3): BOM first, then the declared
+    /// charset, then lossy UTF-8.
+    #[test]
+    fn decode_text_attachment_honours_bom_and_charset() {
+        assert_eq!(decode_text_attachment(None, "héllo".as_bytes()), "héllo");
+        assert_eq!(decode_text_attachment(Some("utf-8"), b"\xEF\xBB\xBFbom"), "bom");
+        // UTF-16LE with its BOM, whatever the declared charset says.
+        assert_eq!(decode_text_attachment(Some("iso-8859-1"), b"\xFF\xFEh\x00i\x00"), "hi");
+        // Latin-1 `é` is 0xE9, invalid on its own as UTF-8.
+        assert_eq!(decode_text_attachment(Some("ISO-8859-1"), b"caf\xE9"), "café");
+        assert_eq!(decode_text_attachment(Some("windows-1252"), b"\x93q\x94"), "\u{201c}q\u{201d}");
+        // An unknown charset, or none, falls back to lossy UTF-8.
+        assert_eq!(decode_text_attachment(Some("x-unknown"), b"caf\xE9"), "caf\u{fffd}");
+        assert_eq!(decode_text_attachment(None, b"caf\xE9"), "caf\u{fffd}");
     }
 
     /// `BODY.PEEK[<part>]` returns the part still in its transfer encoding, so

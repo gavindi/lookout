@@ -1014,6 +1014,17 @@ pub(crate) struct PendingAttachment {
     pub(crate) button: gtk::MenuButton,
 }
 
+/// An attachment preview (item 7.3.4) waiting on one part's bytes, kept in
+/// `UiState::pending_previews`. Matched on the dialog still being alive
+/// rather than on the message being on screen, because a preview can sit
+/// over a popped-out window, and the reading pane can repaint underneath it.
+pub(crate) struct PendingPreview {
+    pub(crate) mailbox: MailboxId,
+    pub(crate) uid: Uid,
+    pub(crate) part_number: String,
+    pub(crate) preview: crate::attachment_preview::dialog::WeakAttachmentPreview,
+}
+
 /// One fetched part in an [`AttachmentBatch`]: the part (for classifying it
 /// as an attachment vs an inline `cid:` image) plus its de-duplicated save
 /// name and bytes.
@@ -1541,6 +1552,11 @@ pub(crate) struct UiState {
     /// user navigates away first). One at a time; the strip's buttons ignore
     /// a click while one is outstanding. See `PendingAttachment`.
     pub(crate) pending_attachment: Option<PendingAttachment>,
+    /// Attachment previews waiting on bytes (item 7.3.4). Separate from
+    /// `pending_attachment`, so a preview's ◀ ▶ needs no row button and
+    /// doesn't block the row actions. More than one only when previews are
+    /// open in several windows. See `PendingPreview`.
+    pub(crate) pending_previews: Vec<PendingPreview>,
     /// A "Save all" / "Download as zip" run currently in flight (item 1.23) -
     /// the attachments' parts are fetched one at a time, then written together
     /// once the queue drains. One at a time; see `AttachmentBatch`.

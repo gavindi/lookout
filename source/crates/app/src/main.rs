@@ -5,6 +5,7 @@
 mod app_config;
 mod assistant;
 mod assistant_tools;
+mod attachment_preview;
 mod automatic_replies_view;
 mod background;
 mod background_image;

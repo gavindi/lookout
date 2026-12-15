@@ -67,6 +67,19 @@
     post({ action, card: cardIndex(card), part: target.dataset.part, x: rect.left, y: rect.bottom });
   });
 
+  // An attachment tile's menu (item 7.3.5): right click, the Menu key or
+  // Shift+F10 on a tile always asks for the menu, where a plain click
+  // previews what can be previewed.
+  document.addEventListener('contextmenu', (event) => {
+    const tile = event.target.closest('[data-action="attachment"]');
+    if (!tile) return;
+    const card = tile.closest('[data-card]');
+    if (!card) return;
+    event.preventDefault();
+    const rect = tile.getBoundingClientRect();
+    post({ action: 'attachment', card: cardIndex(card), part: tile.dataset.part, x: rect.left, y: rect.bottom, menu: true });
+  });
+
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Enter' && event.key !== ' ') return;
     const head = event.target.closest('.head');

@@ -290,6 +290,8 @@ pub fn build_window(app: &adw::Application, worker: Rc<Worker>) -> adw::Applicat
     // Mirror the folder-name preference before the folder pane is built
     // (UX-03); the Config switch keeps the mirror in step afterwards.
     crate::settings::set_use_server_folder_names(settings.get_bool(crate::settings::MAIL_USE_SERVER_FOLDER_NAMES));
+    // Likewise whether attachment preview may convert Office files (7.3.6).
+    crate::settings::set_preview_office_attachments(settings.get_bool(crate::settings::MAIL_PREVIEW_OFFICE_ATTACHMENTS));
     crate::last_view::migrate_legacy(&settings);
     crate::background_image::migrate_legacy(&settings);
     // The optional Fluent icon pack (UX-80): applied before any widget is
@@ -704,6 +706,7 @@ pub fn build_window(app: &adw::Application, worker: Rc<Worker>) -> adw::Applicat
         body_fetch_error: None,
         body_fetch_generation: 0,
         pending_attachment: None,
+        pending_previews: Vec::new(),
         pending_attachment_batch: None,
         pending_raw_message: None,
         pending_report_phishing: None,
@@ -8862,6 +8865,16 @@ pub fn build_window(app: &adw::Application, worker: Rc<Worker>) -> adw::Applicat
         });
     }
 
+    // Config → Mail → "Preview Office documents" (item 7.3.6): takes effect on
+    // the next attachment strip, tile click or preview.
+    {
+        let state = state.clone();
+        config_view.preview_office_row.connect_active_notify(move |row| {
+            state.borrow().settings.set_bool(crate::settings::MAIL_PREVIEW_OFFICE_ATTACHMENTS, row.is_active());
+            crate::settings::set_preview_office_attachments(row.is_active());
+        });
+    }
+
     // Config → Mail → "Use server folder names" (UX-03): repaint the folder
     // pane under the server's own names, or Outlook's well-known role names,
     // and refresh the open folder's header title.
@@ -9588,6 +9601,9 @@ pub fn build_window(app: &adw::Application, worker: Rc<Worker>) -> adw::Applicat
         config_view
             .server_folder_names_row
             .set_active(persisted.get_bool(crate::settings::MAIL_USE_SERVER_FOLDER_NAMES));
+        config_view
+            .preview_office_row
+            .set_active(persisted.get_bool(crate::settings::MAIL_PREVIEW_OFFICE_ATTACHMENTS));
         config_view
             .focused_inbox_local_row
             .set_active(persisted.get_bool(crate::settings::MAIL_FOCUSED_INBOX_LOCAL));
