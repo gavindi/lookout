@@ -1,0 +1,53 @@
+From: Sender <sender@example.com>
+To: recipient@example.com
+Subject: Statements, combined
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="outer-alt"
+
+--outer-alt
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+First statement.
+
+[statement-one.pdf]
+
+Second statement.
+
+[statement-two.pdf]
+
+Third note.
+
+--outer-alt
+Content-Type: multipart/mixed; boundary="inner-mixed"
+
+--inner-mixed
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+<html><head><style>p.first { color: navy; }</style></head><body><p class="first">SEGMENT-ONE</p></body></html>
+--inner-mixed
+Content-Type: application/pdf; name="statement-one.pdf"
+Content-Disposition: inline; filename="statement-one.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQKJWZha2UgcGRmIG9uZQo=
+--inner-mixed
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+<html><head><style>p.second { color: teal; }</style></head><body><p class="second">SEGMENT-TWO</p></body></html>
+--inner-mixed
+Content-Type: application/pdf; name="statement-two.pdf"
+Content-Disposition: inline; filename="statement-two.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQKJWZha2UgcGRmIHR3bwo=
+--inner-mixed
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+<html><body><p>SEGMENT-THREE</p></body></html>
+--inner-mixed--
+
+--outer-alt--

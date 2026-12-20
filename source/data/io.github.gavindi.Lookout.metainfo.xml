@@ -75,6 +75,11 @@
     <color type="primary" scheme_preference="dark">#006cb7</color>
   </branding>
   <releases>
+    <release version="0.9.326" date="2026-12-20">
+      <description>
+        <p>Files sent the way Apple Mail sends them now show as attachments. A message whose PDFs or other files were marked to appear inline now shows the paperclip in the message list, is found by the "Has attachments" filter and search, and lists its files so they can be opened, previewed or saved. A message that mixes text and files, such as several emails combined into one, now shows all of its text instead of only the first part.</p>
+      </description>
+    </release>
     <release version="0.9.325" date="2026-12-15">
       <description>
         <p>Attachments can now be previewed without leaving Lookout. Click an image, PDF or text attachment, or choose Preview from its menu, to see it in a window where you can step through the message's other attachments, open it, or save it. When LibreOffice is installed, Word, Excel, PowerPoint and OpenDocument files can be previewed too; this can be turned off in Settings.</p>

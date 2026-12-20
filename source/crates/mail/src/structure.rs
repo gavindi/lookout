@@ -93,14 +93,20 @@ fn leaf(common: &BodyContentCommon, other: &BodyContentSinglePart, path: &[u32],
     // when it declares `Content-Disposition: attachment` (a quirk some
     // servers emit for the plain-text half of an alternative). An attachment
     // is any other non-text leaf that declares `Content-Disposition:
-    // attachment`, or carries a filename without an explicit `inline`
-    // disposition. Inline `cid:` images inside `multipart/related` stay
-    // non-attachments even when they carry a filename (senders commonly
-    // attach `filename=` to an inline image), so they never surface in the
-    // attachment strip. An embedded `message/rfc822` is always an attachment.
+    // attachment`, or carries a filename and isn't shown in place. Only an
+    // image is shown in place - one marked `inline`, or one with a
+    // Content-ID for a `cid:` reference (senders commonly attach `filename=`
+    // to such an image) - plus an inline iMIP payload, which the invitation
+    // banner shows. Anything else named stays an attachment even when it is
+    // marked `inline`: Apple Mail sends every file that way, and an inline
+    // PDF has nowhere to appear but the strip. An embedded `message/rfc822`
+    // is always an attachment.
     let is_text_leaf = ty.eq_ignore_ascii_case("text") && (subtype.eq_ignore_ascii_case("plain") || subtype.eq_ignore_ascii_case("html"));
     let disposition_is = |ty: &str| matches!(&common.disposition, Some(d) if d.ty.eq_ignore_ascii_case(ty));
-    let is_attachment = embedded_message || !is_text_leaf && (disposition_is("attachment") || filename.is_some() && !disposition_is("inline"));
+    let is_image = ty.eq_ignore_ascii_case("image");
+    let is_calendar = ty.eq_ignore_ascii_case("text") && subtype.eq_ignore_ascii_case("calendar");
+    let shown_in_place = is_image && (disposition_is("inline") || other.id.is_some()) || is_calendar && disposition_is("inline");
+    let is_attachment = embedded_message || !is_text_leaf && (disposition_is("attachment") || filename.is_some() && !shown_in_place);
 
     BodyPart {
         part_number: path.iter().map(u32::to_string).collect::<Vec<_>>().join("."),
@@ -308,6 +314,80 @@ mod tests {
         assert_eq!(parts[1].filename.as_deref(), Some("logo.png"));
         assert!(!parts[1].is_attachment);
         assert!(!has_attachments(&parts));
+    }
+
+    /// Apple Mail's layout for a message that interleaves text and files:
+    /// `multipart/mixed [html, pdf, html]`, every file marked `inline` with a
+    /// filename.
+    fn apple_mail_mixed(file: BodyStructure<'static>) -> BodyStructure<'static> {
+        let html = || BodyStructure::Text {
+            common: common("text", "html", None, Some(vec![("charset", "utf-8")])),
+            other: single(None, ContentEncoding::SevenBit, 300),
+            lines: 6,
+            extension: None,
+        };
+        BodyStructure::Multipart {
+            common: common("multipart", "alternative", None, None),
+            bodies: vec![
+                text_plain(),
+                BodyStructure::Multipart {
+                    common: common("multipart", "mixed", None, None),
+                    bodies: vec![html(), file, html()],
+                    extension: None,
+                },
+            ],
+            extension: None,
+        }
+    }
+
+    #[test]
+    fn inline_named_pdf_is_an_attachment() {
+        let bs = apple_mail_mixed(BodyStructure::Basic {
+            common: common(
+                "application",
+                "pdf",
+                Some(("inline", Some(vec![("filename", "statement.pdf")]))),
+                Some(vec![("name", "statement.pdf")]),
+            ),
+            other: single(None, ContentEncoding::Base64, 4096),
+            extension: None,
+        });
+        let parts = parts_from_bodystructure(&bs);
+        let numbers: Vec<&str> = parts.iter().map(|p| p.part_number.as_str()).collect();
+        assert_eq!(numbers, ["1", "2.1", "2.2", "2.3"]);
+        assert_eq!(parts[2].content_type, "application/pdf");
+        assert!(parts[2].is_attachment, "an inline PDF has nowhere to show but the strip");
+        assert!(!parts[1].is_attachment && !parts[3].is_attachment);
+        assert!(has_attachments(&parts));
+    }
+
+    #[test]
+    fn inline_named_image_without_cid_is_not_an_attachment() {
+        let bs = apple_mail_mixed(BodyStructure::Basic {
+            common: common("image", "jpeg", Some(("inline", Some(vec![("filename", "photo.jpg")]))), None),
+            other: single(None, ContentEncoding::Base64, 4096),
+            extension: None,
+        });
+        let parts = parts_from_bodystructure(&bs);
+        assert!(!parts[2].is_attachment);
+        assert!(!has_attachments(&parts));
+    }
+
+    #[test]
+    fn named_cid_image_without_a_disposition_is_not_an_attachment() {
+        let bs = BodyStructure::Multipart {
+            common: common("multipart", "related", None, None),
+            bodies: vec![
+                text_plain(),
+                BodyStructure::Basic {
+                    common: common("image", "png", None, Some(vec![("name", "logo.png")])),
+                    other: single(Some("<logo@lookout.test>"), ContentEncoding::Base64, 1024),
+                    extension: None,
+                },
+            ],
+            extension: None,
+        };
+        assert!(!has_attachments(&parts_from_bodystructure(&bs)));
     }
 
     #[test]

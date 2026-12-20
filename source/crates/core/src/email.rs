@@ -267,6 +267,25 @@ impl BodyPart {
         self.content_type.eq_ignore_ascii_case("text/calendar")
     }
 
+    /// Whether this part is an image (`image/*`). An image is the one kind
+    /// of named part a mail body can show in place (as a `cid:` reference,
+    /// or an Apple Mail-style inline picture), so it is the only named
+    /// non-text part that an `inline` disposition keeps out of the
+    /// attachment strip - an inline PDF is still an attachment.
+    pub fn is_image(&self) -> bool {
+        self.content_type.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
+    }
+
+    /// Whether a cached part's `is_attachment` predates the rule that an
+    /// `inline` disposition only hides images and calendar payloads: a named,
+    /// non-text, non-image, non-calendar part that is flagged as not an
+    /// attachment can only have been hidden by its `inline` disposition, and
+    /// is an attachment under the current rule. Drives the cache's one-time
+    /// repair of rows stored before the rule changed.
+    pub fn is_misfiled_inline_attachment(&self) -> bool {
+        !self.is_attachment && self.filename.is_some() && !self.is_text() && !self.is_calendar() && !self.is_image()
+    }
+
     /// Whether this part is a TNEF payload (`application/ms-tnef` and its
     /// historical spellings). The body-fetch path downloads these alongside
     /// the text parts so the decoder (OUTLOOK_PARITY.md §4.6, M-45) can turn

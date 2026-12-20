@@ -26,9 +26,31 @@ pub fn parse_body(uid: Uid, raw: &[u8]) -> Option<EmailBody> {
     // plain-text-only message is free to be rebuilt from scratch
     // (`linkify_to_html`) since there's no markup to preserve.
     let has_real_html = matches!(message.html_part(0).map(|p| &p.body), Some(PartType::Html(_)));
-    let html_body = match message.html_part(0).map(|p| &p.body) {
-        Some(PartType::Html(html)) => Some(linkify_html_text_nodes(html.as_ref())),
-        _ => text_body.as_deref().map(linkify_to_html),
+    // mail-parser numbers its parts by flat index, not by IMAP section path;
+    // compute the `BODY[<n>]` path for every part so `EmailBody::parts`
+    // carries numbers an on-demand `FetchAttachment` can actually fetch with
+    // (and so the HTML segments below can be told apart by their parent).
+    let paths = part_paths(&message);
+    let html_body = if has_real_html {
+        // Every genuine `text/html` body part, in order: Apple Mail-style
+        // messages interleave several between their files, and
+        // `joined_html_segments` keeps the ones that belong together.
+        let segments: Vec<HtmlSegment> = message
+            .html_body
+            .iter()
+            .filter_map(|id| {
+                let part = message.parts.get(*id as usize)?;
+                let PartType::Html(html) = &part.body else { return None };
+                Some(HtmlSegment {
+                    part_number: paths.get(id)?.clone(),
+                    named: part.attachment_name().is_some(),
+                    html: linkify_html_text_nodes(html.as_ref()),
+                })
+            })
+            .collect();
+        joined_html_segments(segments)
+    } else {
+        text_body.as_deref().map(linkify_to_html)
     };
 
     // The iMIP payload: the first `text/calendar` leaf in the part tree
@@ -50,10 +72,6 @@ pub fn parse_body(uid: Uid, raw: &[u8]) -> Option<EmailBody> {
     // message; the partial-fetch path parses the same two parts by number.
     let dsn = delivery_report_from_parts(&message.parts, &headers, text_body.as_deref());
 
-    // mail-parser numbers its parts by flat index, not by IMAP section path;
-    // compute the `BODY[<n>]` path for every part so `EmailBody::parts`
-    // carries numbers an on-demand `FetchAttachment` can actually fetch with.
-    let paths = part_paths(&message);
     // A TNEF payload (`winmail.dat`, item 1.21 / M-45) is decoded before the
     // parts list is finished: its inner attachments replace the raw part, and
     // its RTF/plain bodies fill in whatever the MIME parts don't carry.
@@ -88,14 +106,7 @@ pub fn parse_body(uid: Uid, raw: &[u8]) -> Option<EmailBody> {
             if content_type.eq_ignore_ascii_case(lookout_core::DELIVERY_STATUS_PART_CONTENT_TYPE) || content_type.eq_ignore_ascii_case("text/rfc822-headers") {
                 return None;
             }
-            // Same heuristic as the BODYSTRUCTURE path (`structure.rs`): a
-            // part is an attachment when it declares `Content-Disposition:
-            // attachment`, or when it carries a filename without an explicit
-            // `inline` disposition. An inline `cid:` image - even one with a
-            // filename, as senders commonly emit - stays in the HTML body and
-            // must not surface in the attachment strip.
-            let disposition = part.content_disposition();
-            let is_attachment = disposition.as_ref().is_some_and(|d| d.is_attachment()) || part.attachment_name().is_some() && disposition.as_ref().is_none_or(|d| !d.is_inline());
+            let is_attachment = mime_part_is_attachment(part);
             Some(BodyPart {
                 part_number,
                 content_type,
@@ -129,6 +140,129 @@ pub fn parse_body(uid: Uid, raw: &[u8]) -> Option<EmailBody> {
         headers,
         auth_results,
     })
+}
+
+/// One decoded `text/html` body part, as `joined_html_segments` takes it.
+struct HtmlSegment {
+    /// The part's IMAP section path (`2.1`), whose parent says which
+    /// container it sits in.
+    part_number: String,
+    /// Whether the part carries a filename - an attached `.html` file, not a
+    /// segment of the body.
+    named: bool,
+    html: String,
+}
+
+/// The section path of a part's container: `2` for `2.1`, empty for a
+/// top-level part.
+fn parent_section(part_number: &str) -> &str {
+    part_number.rsplit_once('.').map_or("", |(parent, _)| parent)
+}
+
+/// The message's visible HTML, from its `text/html` body parts in order.
+/// Usually that is just the first part. An Apple Mail-style message - a
+/// `multipart/mixed` that interleaves HTML with files, as when several
+/// emails are combined into one - carries one segment per stretch of text,
+/// all children of the same container; those are joined so the whole
+/// message shows, not only its first stretch. A part in another container
+/// (a forwarded message's alternative) or one with a filename (an attached
+/// page) is not part of the body and is left out.
+fn joined_html_segments(segments: Vec<HtmlSegment>) -> Option<String> {
+    let mut segments = segments.into_iter();
+    let first = segments.next()?;
+    let parent = parent_section(&first.part_number).to_string();
+    let rest: Vec<String> = segments
+        .filter(|segment| !segment.named && parent_section(&segment.part_number) == parent)
+        .map(|segment| segment.html)
+        .collect();
+    if rest.is_empty() {
+        return Some(first.html);
+    }
+    Some(join_html_segments(&first.html, &rest))
+}
+
+/// The byte range of an HTML document's `<body>` content: from just after
+/// the opening tag to the closing tag (or the end). `None` when there is no
+/// `<body>` tag. ASCII lowercasing keeps byte offsets, so the range indexes
+/// the original string.
+fn body_content_range(html: &str) -> Option<std::ops::Range<usize>> {
+    let lower = html.to_ascii_lowercase();
+    let open = lower.find("<body")?;
+    let start = open + lower[open..].find('>')? + 1;
+    let end = lower.rfind("</body").filter(|end| *end >= start).unwrap_or(html.len());
+    Some(start..end)
+}
+
+/// The `<style>` elements in `html` before `limit` - a later segment's head
+/// styles, which its body content still needs once it is moved into the
+/// first segment's document.
+fn style_blocks(html: &str, limit: usize) -> Vec<&str> {
+    let lower = html[..limit].to_ascii_lowercase();
+    let mut blocks = Vec::new();
+    let mut from = 0;
+    while let Some(open) = lower[from..].find("<style").map(|i| from + i) {
+        let Some(close) = lower[open..].find("</style>").map(|i| open + i + "</style>".len()) else {
+            break;
+        };
+        blocks.push(&html[open..close]);
+        from = close;
+    }
+    blocks
+}
+
+/// Joins HTML documents into one: the first stays whole (its head and
+/// styles included), and each later one contributes its head's `<style>`
+/// blocks and its `<body>` content - or the whole segment, when it has no
+/// `<body>` - inserted, in order, before the first document's `</body>`
+/// (appended when it has none).
+fn join_html_segments(first: &str, rest: &[String]) -> String {
+    let mut insert = String::new();
+    for segment in rest {
+        match body_content_range(segment) {
+            Some(range) => {
+                let head_end = segment.to_ascii_lowercase().find("<body").unwrap_or(0);
+                for style in style_blocks(segment, head_end) {
+                    insert.push_str(style);
+                }
+                insert.push_str(&segment[range]);
+            }
+            None => insert.push_str(segment),
+        }
+    }
+    let at = body_content_range(first).map_or(first.len(), |range| range.end);
+    let mut joined = String::with_capacity(first.len() + insert.len());
+    joined.push_str(&first[..at]);
+    joined.push_str(&insert);
+    joined.push_str(&first[at..]);
+    joined
+}
+
+/// Whether one of mail_parser's attachment-list parts belongs in the
+/// attachment strip - the same rule the `BODYSTRUCTURE` path applies
+/// (`structure.rs`): an embedded message always does; otherwise a part that
+/// declares `Content-Disposition: attachment`, or carries a filename and
+/// isn't shown in place. Only an image is shown in place (one marked
+/// `inline`, or one with a Content-ID for a `cid:` reference, even when it
+/// carries a filename, as senders commonly emit), plus an inline iMIP
+/// payload. A named PDF marked `inline` - Apple Mail sends every file that
+/// way - is still an attachment.
+fn mime_part_is_attachment(part: &mail_parser::MessagePart<'_>) -> bool {
+    if matches!(part.body, PartType::Message(_)) {
+        return true;
+    }
+    let disposition = part.content_disposition();
+    if disposition.is_some_and(|d| d.is_attachment()) {
+        return true;
+    }
+    if part.attachment_name().is_none() {
+        return false;
+    }
+    let inline = disposition.is_some_and(|d| d.is_inline());
+    let content_type = part.content_type();
+    let is_image = content_type.is_some_and(|ct| ct.ctype().eq_ignore_ascii_case("image"));
+    let is_calendar = content_type.is_some_and(|ct| ct.ctype().eq_ignore_ascii_case("text") && ct.subtype().is_some_and(|sub| sub.eq_ignore_ascii_case("calendar")));
+    let shown_in_place = is_image && (inline || part.content_id().is_some()) || is_calendar && inline;
+    !shown_in_place
 }
 
 /// Extracts an RFC 3464 delivery status notification from mail-parser's flat
@@ -349,9 +483,7 @@ pub fn parse_draft_prefill(raw: &[u8]) -> Option<DraftPrefillContent> {
             if content_type.eq_ignore_ascii_case("text/calendar") {
                 return None;
             }
-            let disposition = part.content_disposition();
-            let is_attachment = disposition.as_ref().is_some_and(|d| d.is_attachment()) || part.attachment_name().is_some() && disposition.as_ref().is_none_or(|d| !d.is_inline());
-            if !is_attachment {
+            if !mime_part_is_attachment(part) {
                 return None;
             }
             Some(Attachment {
@@ -449,12 +581,18 @@ fn part_paths(message: &Message<'_>) -> HashMap<u32, String> {
             }
         } else {
             // A leaf (text, binary, or an embedded message - never descended
-            // into). A root single part is section "1".
-            if prefix.is_empty() {
+            // into). A root single part is section "1". Only that pushed
+            // number is popped here: a nested leaf's own number belongs to
+            // the parent's loop, and popping it here too would drop the
+            // parent's number, so a grandchild `2.2` came out as `2`.
+            let root = prefix.is_empty();
+            if root {
                 prefix.push(1);
             }
             out.insert(part_id, prefix.iter().map(u32::to_string).collect::<Vec<_>>().join("."));
-            prefix.pop();
+            if root {
+                prefix.pop();
+            }
         }
     }
     let mut out = HashMap::new();
@@ -489,7 +627,7 @@ pub fn assemble_body_from_parts(uid: Uid, headers: Vec<(String, String)>, all_pa
     // part yields both (the html half is mail_parser's synthesized rendering,
     // same as the whole-message path); a text/html part yields both too (the
     // text half is its converted-to-text rendering).
-    let mut decoded: Vec<(bool, Option<String>, Option<String>)> = Vec::new();
+    let mut decoded: Vec<(&BodyPart, Option<String>, Option<String>)> = Vec::new();
     // The message's iMIP payload (at most one `text/calendar` part). Its bytes
     // are transfer-decoded with the same decoder the attachment path uses and
     // kept as-is - iCalendar is already text, so no charset conversion.
@@ -525,23 +663,36 @@ pub fn assemble_body_from_parts(uid: Uid, headers: Vec<(String, String)>, all_pa
             continue;
         }
         let (text, html) = decode_text_part(part, bytes);
-        decoded.push((part.content_type == "text/html", text, html));
+        decoded.push((part, text, html));
     }
     // Mirrors the whole-message path's alternative handling: the visible text
     // is the first plain part's text (or the first html part's converted text
     // when there's no plain part), and the visible html is the first real
     // html part (or a plain part's synthesized rendering when there's none).
+    // The html side joins an Apple Mail-style message's segments the same
+    // way (`joined_html_segments`).
+    let is_html = |part: &BodyPart| part.content_type == "text/html";
     let text_body = decoded
         .iter()
-        .find(|(is_html, text, _)| !*is_html && text.is_some())
+        .find(|(part, text, _)| !is_html(part) && text.is_some())
         .and_then(|(_, text, _)| text.clone())
         .or_else(|| decoded.iter().find_map(|(_, text, _)| text.clone()));
-    let has_real_html = decoded.iter().any(|(is_html, _, _)| *is_html);
-    let html_body = decoded
-        .iter()
-        .find(|(is_html, _, html)| *is_html && html.is_some())
-        .and_then(|(_, _, html)| html.clone())
-        .or_else(|| decoded.iter().find_map(|(_, _, html)| html.clone()));
+    let has_real_html = decoded.iter().any(|(part, _, _)| is_html(part));
+    // In section order: the fetched parts arrive in whatever order the
+    // server answered.
+    let mut html_parts: Vec<&(&BodyPart, Option<String>, Option<String>)> = decoded.iter().filter(|(part, _, _)| is_html(part)).collect();
+    html_parts.sort_by_key(|(part, _, _)| part.part_number.split('.').map(|n| n.parse::<u32>().unwrap_or(u32::MAX)).collect::<Vec<_>>());
+    let html_segments: Vec<HtmlSegment> = html_parts
+        .into_iter()
+        .filter_map(|(part, _, html)| {
+            Some(HtmlSegment {
+                part_number: part.part_number.clone(),
+                named: part.filename.is_some(),
+                html: html.clone()?,
+            })
+        })
+        .collect();
+    let html_body = joined_html_segments(html_segments).or_else(|| decoded.iter().find_map(|(_, _, html)| html.clone()));
 
     let dsn = delivery_status.and_then(|bytes| lookout_core::parse_delivery_report(&headers, &bytes, original_headers.as_deref(), text_body.clone()));
 
@@ -1742,6 +1893,110 @@ mod tests {
         let all_parts = vec![text_part("1", "text/plain", Some("utf-8"), "base64"), attachment.clone()];
         let body = assemble_body_from_parts(Uid(4), Vec::new(), &all_parts, &[("1".to_string(), plain.into_bytes())]);
         assert_eq!(body.parts, vec![attachment]);
+    }
+
+    /// Asserts that `html` carries the three segment markers of
+    /// `apple-mail-inline-segments.eml`, in order, inside one document.
+    fn assert_all_segments_in_order(html: &str) {
+        let one = html.find("SEGMENT-ONE").expect("first segment");
+        let two = html.find("SEGMENT-TWO").expect("second segment");
+        let three = html.find("SEGMENT-THREE").expect("third segment");
+        assert!(one < two && two < three, "segments out of order: {html}");
+        assert_eq!(html.to_ascii_lowercase().matches("<body").count(), 1, "one document: {html}");
+        assert!(html.contains("p.second { color: teal; }"), "a later segment keeps its head style: {html}");
+    }
+
+    #[test]
+    fn apple_mail_segments_and_inline_files_survive_the_whole_message_path() {
+        let body = parse_body(Uid(9), &fixture("apple-mail-inline-segments.eml")).expect("parses");
+        let strip: Vec<(&str, Option<&str>)> = body
+            .parts
+            .iter()
+            .filter(|p| p.is_attachment)
+            .map(|p| (p.part_number.as_str(), p.filename.as_deref()))
+            .collect();
+        assert_eq!(strip, [("2.2", Some("statement-one.pdf")), ("2.4", Some("statement-two.pdf"))]);
+        assert_all_segments_in_order(body.html_body.as_deref().expect("html"));
+        assert!(body.text_body.as_deref().is_some_and(|t| t.contains("Third note.")));
+    }
+
+    #[test]
+    fn apple_mail_segments_are_joined_by_the_partial_fetch_path() {
+        let raw = String::from_utf8(fixture("apple-mail-inline-segments.eml")).unwrap();
+        // The three HTML documents, as `BODY.PEEK[2.1]`, `[2.3]` and `[2.5]`
+        // would return them.
+        let docs: Vec<&str> = raw.lines().filter(|line| line.starts_with("<html>")).collect();
+        assert_eq!(docs.len(), 3);
+        let pdf = |number: &str, name: &str| {
+            let mut part = text_part(number, "application/pdf", None, "base64");
+            part.filename = Some(name.to_string());
+            part.is_attachment = true;
+            part
+        };
+        let all_parts = vec![
+            text_part("1", "text/plain", Some("utf-8"), "7bit"),
+            text_part("2.1", "text/html", Some("utf-8"), "7bit"),
+            pdf("2.2", "statement-one.pdf"),
+            text_part("2.3", "text/html", Some("utf-8"), "7bit"),
+            pdf("2.4", "statement-two.pdf"),
+            text_part("2.5", "text/html", Some("utf-8"), "7bit"),
+        ];
+        // Answered out of order, as a server may.
+        let fetched = vec![
+            ("2.5".to_string(), docs[2].as_bytes().to_vec()),
+            ("1".to_string(), b"First statement.".to_vec()),
+            ("2.1".to_string(), docs[0].as_bytes().to_vec()),
+            ("2.3".to_string(), docs[1].as_bytes().to_vec()),
+        ];
+        let body = assemble_body_from_parts(Uid(9), Vec::new(), &all_parts, &fetched);
+        assert_all_segments_in_order(body.html_body.as_deref().expect("html"));
+        assert_eq!(body.parts.len(), 2);
+    }
+
+    #[test]
+    fn html_in_another_container_or_with_a_filename_is_not_joined() {
+        let segment = |part_number: &str, named: bool, html: &str| HtmlSegment {
+            part_number: part_number.to_string(),
+            named,
+            html: html.to_string(),
+        };
+        let joined = joined_html_segments(vec![
+            segment("1.2", false, "<html><body>MAIN</body></html>"),
+            segment("2.1", false, "<html><body>FORWARDED</body></html>"),
+            segment("1.3", true, "<html><body>ATTACHED-PAGE</body></html>"),
+        ])
+        .unwrap();
+        assert_eq!(joined, "<html><body>MAIN</body></html>");
+    }
+
+    #[test]
+    fn join_html_segments_handles_fragments_without_a_body() {
+        assert_eq!(join_html_segments("<p>one</p>", &["<p>two</p>".to_string()]), "<p>one</p><p>two</p>");
+        assert_eq!(
+            join_html_segments("<BODY class=x><p>one</p></BODY>", &["<p>two</p>".to_string()]),
+            "<BODY class=x><p>one</p><p>two</p></BODY>"
+        );
+    }
+
+    #[test]
+    fn single_html_messages_are_unchanged() {
+        for name in ["html-inline-css.eml", "with-attachment.eml", "html-cid-image.eml"] {
+            let raw = fixture(name);
+            let body = parse_body(Uid(1), &raw).expect("parses");
+            let message = MessageParser::default().parse(&raw).unwrap();
+            let expected = match message.html_part(0).map(|p| &p.body) {
+                Some(PartType::Html(html)) => linkify_html_text_nodes(html.as_ref()),
+                _ => linkify_to_html(message.body_text(0).unwrap().as_ref()),
+            };
+            assert_eq!(body.html_body.as_deref(), Some(expected.as_str()), "{name}");
+        }
+    }
+
+    #[test]
+    fn draft_prefill_keeps_an_inline_named_pdf() {
+        let prefill = parse_draft_prefill(&fixture("apple-mail-inline-segments.eml")).expect("parses");
+        let names: Vec<&str> = prefill.attachments.iter().map(|a| a.filename.as_str()).collect();
+        assert_eq!(names, ["statement-one.pdf", "statement-two.pdf"]);
     }
 
     #[test]

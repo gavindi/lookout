@@ -430,6 +430,119 @@ fn repair_misfiled_bodies(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// The one part of a cached `EmailBody` that `repair_inline_named_attachments`
+/// reads, for the same reason as `BodyHeadersOnly`.
+#[derive(serde::Deserialize)]
+struct BodyPartsOnly {
+    #[serde(default)]
+    parts: Vec<lookout_core::BodyPart>,
+}
+
+/// Whether a message's structure carries two or more unnamed `text/html`
+/// parts in one container - an Apple Mail-style body that older builds
+/// showed only the first segment of (see `body::joined_html_segments`).
+fn has_html_segments(structure: &[lookout_core::BodyPart]) -> bool {
+    let parent = |part_number: &str| part_number.rsplit_once('.').map_or(String::new(), |(parent, _)| parent.to_string());
+    let mut seen = std::collections::HashSet::new();
+    structure
+        .iter()
+        .filter(|part| part.content_type == "text/html" && part.filename.is_none())
+        .any(|part| !seen.insert(parent(&part.part_number)))
+}
+
+/// One-time repair for messages cached before a named file marked `inline`
+/// counted as an attachment. Apple Mail sends every file as `inline`, so an
+/// inline PDF used to be left out of the strip, and a message whose only
+/// files were sent that way had no paperclip, was missed by the "has
+/// attachments" filter and search, and its files could not be opened.
+///
+/// A cached part keeps no disposition, but under the old rule a named,
+/// non-text, non-image, non-calendar part could only be flagged as no
+/// attachment because of an `inline` disposition, so those parts are
+/// flipped in place (`BodyPart::is_misfiled_inline_attachment`) and
+/// `has_attachment` follows. Bodies are re-assembled on the next open rather
+/// than patched, because they changed in ways their JSON can't rebuild:
+/// - a repaired message's body carries the same stale part list;
+/// - an Apple Mail-style body with several HTML segments kept only the first;
+/// - a body parsed whole (a message with no `BODYSTRUCTURE`) numbered nested
+///   parts wrongly (`2.2` came out as `2`), so saving an attachment fetched
+///   the wrong section.
+///
+/// The search index holds only the subject, addresses and body text, none of
+/// which change, so it is left alone. Rows that don't change are not
+/// rewritten, so a second run changes nothing; it runs in the migration
+/// transaction that bumps `user_version` anyway.
+fn repair_inline_named_attachments(conn: &Connection) -> Result<()> {
+    let mut repaired: Vec<(String, u32, String)> = Vec::new();
+    let mut stale_bodies: Vec<(String, u32)> = Vec::new();
+    {
+        let mut select = conn.prepare("SELECT mailbox_id, uid, data FROM messages WHERE data LIKE '%\"filename\":\"%' AND data LIKE '%\"is_attachment\":false%'")?;
+        let mut rows = select.query([])?;
+        while let Some(row) = rows.next()? {
+            let mailbox_id: String = row.get(0)?;
+            let uid: u32 = row.get(1)?;
+            let data: String = row.get(2)?;
+            let Ok(mut summary) = serde_json::from_str::<EmailSummary>(&data) else {
+                continue;
+            };
+            let Some(structure) = summary.structure.as_mut() else {
+                continue;
+            };
+            let mut changed = false;
+            for part in structure.iter_mut().filter(|part| part.is_misfiled_inline_attachment()) {
+                part.is_attachment = true;
+                changed = true;
+            }
+            if changed {
+                summary.has_attachment = crate::structure::has_attachments(structure);
+                repaired.push((mailbox_id.clone(), uid, serde_json::to_string(&summary)?));
+                stale_bodies.push((mailbox_id, uid));
+            }
+        }
+    }
+    {
+        // Several HTML segments need no named part, so these rows are not
+        // all in the selection above.
+        let mut select = conn.prepare(
+            "SELECT m.mailbox_id, m.uid, m.data FROM messages m JOIN bodies b ON b.mailbox_id = m.mailbox_id AND b.uid = m.uid WHERE m.data LIKE '%text/html%text/html%'",
+        )?;
+        let mut rows = select.query([])?;
+        while let Some(row) = rows.next()? {
+            let data: String = row.get(2)?;
+            let Ok(summary) = serde_json::from_str::<EmailSummary>(&data) else {
+                continue;
+            };
+            if summary.structure.as_deref().is_some_and(has_html_segments) {
+                stale_bodies.push((row.get(0)?, row.get(1)?));
+            }
+        }
+    }
+    {
+        let mut select = conn.prepare(
+            "SELECT b.mailbox_id, b.uid, b.data FROM bodies b JOIN messages m ON m.mailbox_id = b.mailbox_id AND m.uid = b.uid WHERE json_extract(m.data, '$.structure') IS NULL",
+        )?;
+        let mut rows = select.query([])?;
+        while let Some(row) = rows.next()? {
+            let body: Vec<u8> = row.get(2)?;
+            if serde_json::from_slice::<BodyPartsOnly>(&body).is_ok_and(|body| !body.parts.is_empty()) {
+                stale_bodies.push((row.get(0)?, row.get(1)?));
+            }
+        }
+    }
+    if !repaired.is_empty() || !stale_bodies.is_empty() {
+        tracing::info!(attachments = repaired.len(), bodies = stale_bodies.len(), "cache: repairing inline named attachments");
+    }
+    let mut update = conn.prepare("UPDATE messages SET data = ?3 WHERE mailbox_id = ?1 AND uid = ?2")?;
+    for (mailbox_id, uid, data) in repaired {
+        update.execute(rusqlite::params![mailbox_id, uid, data])?;
+    }
+    let mut delete = conn.prepare("DELETE FROM bodies WHERE mailbox_id = ?1 AND uid = ?2")?;
+    for (mailbox_id, uid) in stale_bodies {
+        delete.execute(rusqlite::params![mailbox_id, uid])?;
+    }
+    Ok(())
+}
+
 fn unescape_quoted_option(value: &mut Option<String>) -> bool {
     let Some(current) = value.as_ref() else {
         return false;
@@ -1092,7 +1205,13 @@ impl Cache {
         // bodies, snoozes and the search index. Version 7 and older still take
         // the full wipe below, because those rows are missing fields that can
         // only be filled by re-fetching.
-        const ENVELOPE_CACHE_VERSION: i64 = 9;
+        // Version 11: a named file marked `inline` (Apple Mail's way of
+        // sending every file) now counts as an attachment unless it is an
+        // image or a calendar payload. Cached structures are flipped in place
+        // and the bodies they affect are dropped (see
+        // `repair_inline_named_attachments`); it is shared with the body
+        // version below.
+        const ENVELOPE_CACHE_VERSION: i64 = 11;
         /// The last envelope format that still needs a full wipe rather than
         /// the in-place quoted-string repair.
         const ENVELOPE_LEGACY_WIPE_VERSION: i64 = 7;
@@ -1121,10 +1240,17 @@ impl Cache {
         // `Message-ID` and dropped in place (see `repair_misfiled_bodies`)
         // rather than wiping every body; caches older than version 8 still
         // take the full wipe below, which removes them anyway.
-        const BODY_CACHE_VERSION: i64 = 10;
+        // Version 11: Apple Mail-style bodies join all their HTML segments,
+        // and whole-message parsing numbers nested parts correctly; the
+        // affected bodies are dropped by the same envelope repair.
+        const BODY_CACHE_VERSION: i64 = 11;
         /// The last body format that still needs a full wipe rather than the
         /// in-place misfiled-body repair.
         const BODY_LEGACY_WIPE_VERSION: i64 = 8;
+        /// The version whose migration drops misfiled prefetch bodies.
+        const MISFILED_BODY_VERSION: i64 = 10;
+        /// The version whose migration repairs inline named attachments.
+        const INLINE_ATTACHMENT_VERSION: i64 = 11;
         // Version 3: the whole-message fallback path (`parse_body`) used to
         // number attachment parts by enumerate counter ("0", "1", ...) instead
         // of their IMAP section paths, so cached bodies from those builds
@@ -1159,10 +1285,15 @@ impl Cache {
             }
             if stored < BODY_LEGACY_WIPE_VERSION {
                 tx.execute("DELETE FROM bodies", [])?;
-            } else if stored < BODY_CACHE_VERSION {
+            } else if stored < MISFILED_BODY_VERSION {
                 // After the envelope repair above, so both sides compare
                 // unescaped message IDs.
                 repair_misfiled_bodies(&tx)?;
+            }
+            // Version 11 (both tables). A wiped envelope table has nothing to
+            // repair; a wiped body table still leaves the envelope half.
+            if (ENVELOPE_LEGACY_WIPE_VERSION..INLINE_ATTACHMENT_VERSION).contains(&stored) {
+                repair_inline_named_attachments(&tx)?;
             }
             if stored < BODY_CACHE_VERSION || stored < ENVELOPE_CACHE_VERSION {
                 tx.pragma_update(None, "user_version", BODY_CACHE_VERSION.max(ENVELOPE_CACHE_VERSION))?;
@@ -4236,6 +4367,106 @@ mod tests {
         assert!(cache.has_body(&mailbox_id, Uid(1), UidValidity(1)).unwrap(), "the repair runs once");
 
         let _ = std::fs::remove_file(path);
+    }
+
+    /// Rows cached before a named file marked `inline` counted as an
+    /// attachment. The version-11 migration flags those parts and the
+    /// message's paperclip in place, drops the bodies that changed (and an
+    /// Apple Mail-style body that showed only its first segment), and leaves
+    /// images, calendar payloads and unaffected rows alone.
+    #[test]
+    fn inline_named_attachment_repair_flags_rows_in_place() {
+        let account_id = temp_account_id();
+        let mailbox_id = MailboxId::new(&account_id, "INBOX");
+        let path = cache_dir().join(format!("{}.sqlite3", sanitize_filename(&account_id)));
+        let cache = Cache::open(&account_id).unwrap();
+
+        let part = |number: &str, content_type: &str, filename: Option<&str>, is_attachment: bool| lookout_core::BodyPart {
+            part_number: number.to_string(),
+            content_type: content_type.to_string(),
+            charset: None,
+            transfer_encoding: Some("base64".to_string()),
+            filename: filename.map(str::to_string),
+            cid: None,
+            size: 100,
+            is_attachment,
+        };
+        let with_structure = |uid: u32, structure: Vec<lookout_core::BodyPart>| {
+            let mut summary = sample_summary(&mailbox_id, uid, Some("preview"));
+            summary.has_attachment = structure.iter().any(|p| p.is_attachment);
+            summary.structure = Some(structure);
+            summary
+        };
+        let summaries = [
+            // 1: Apple Mail - two HTML segments around an inline PDF.
+            with_structure(
+                1,
+                vec![
+                    part("1", "text/plain", None, false),
+                    part("2.1", "text/html", None, false),
+                    part("2.2", "application/pdf", Some("statement.pdf"), false),
+                    part("2.3", "text/html", None, false),
+                ],
+            ),
+            // 2: a named inline image and calendar payload stay as they are.
+            with_structure(
+                2,
+                vec![
+                    part("1", "text/html", None, false),
+                    part("2", "image/png", Some("logo.png"), false),
+                    part("3", "text/calendar", Some("invite.ics"), false),
+                ],
+            ),
+            // 3: an ordinary attachment, already flagged.
+            with_structure(3, vec![part("1", "text/plain", None, false), part("2", "application/pdf", Some("doc.pdf"), true)]),
+        ];
+        cache.replace_messages(&mailbox_id, UidValidity(1), &summaries).unwrap();
+        for uid in 1..=3 {
+            cache.store_body(&mailbox_id, Uid(uid), UidValidity(1), &sample_body("body")).unwrap();
+        }
+
+        // A cache written by the build before the fix.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", 10).unwrap();
+        }
+        let cache = Cache::open(&account_id).unwrap();
+        let by_uid = cache.load_messages_by_uid(&mailbox_id, UidValidity(1)).unwrap();
+        let apple = &by_uid[&Uid(1)];
+        assert!(apple.has_attachment, "the inline PDF gives the row its paperclip");
+        assert!(apple.structure.as_ref().unwrap()[2].is_attachment);
+        assert!(!cache.has_body(&mailbox_id, Uid(1), UidValidity(1)).unwrap(), "its stale body is dropped");
+        assert_eq!(&by_uid[&Uid(2)], &summaries[1], "images and invitations are untouched");
+        assert!(cache.has_body(&mailbox_id, Uid(2), UidValidity(1)).unwrap());
+        assert_eq!(&by_uid[&Uid(3)], &summaries[2]);
+        assert!(cache.has_body(&mailbox_id, Uid(3), UidValidity(1)).unwrap());
+        assert_eq!(cache.search("subject 1", 10).unwrap().len(), 1, "the row stays searchable");
+        let version: i64 = rusqlite::Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 11);
+
+        // A second open changes nothing: the re-fetched body stays.
+        cache.store_body(&mailbox_id, Uid(1), UidValidity(1), &sample_body("again")).unwrap();
+        let cache = Cache::open(&account_id).unwrap();
+        assert!(cache.has_body(&mailbox_id, Uid(1), UidValidity(1)).unwrap(), "the repair runs once");
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn html_segments_are_siblings_without_a_filename() {
+        let html = |number: &str, filename: Option<&str>| lookout_core::BodyPart {
+            part_number: number.to_string(),
+            content_type: "text/html".to_string(),
+            charset: None,
+            transfer_encoding: None,
+            filename: filename.map(str::to_string),
+            cid: None,
+            size: 0,
+            is_attachment: false,
+        };
+        assert!(has_html_segments(&[html("2.1", None), html("2.3", None)]));
+        assert!(!has_html_segments(&[html("1.2", None), html("2.2", None)]), "different containers");
+        assert!(!has_html_segments(&[html("1", None), html("2", Some("page.html"))]), "an attached page");
     }
 
     /// The selected-header markers survive the JSON envelope round trip, so a
