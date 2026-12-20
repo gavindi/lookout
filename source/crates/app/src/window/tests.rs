@@ -3647,21 +3647,21 @@ fn attachment_preview_fetches_through_the_account_and_is_answered() {
     assert!(state.borrow().pending_previews.is_empty(), "an answered request is forgotten");
 
     // Stepping back fetches the other attachment; a failure is shown.
-    preview.dialog().activate_action("preview.previous", None).expect("the previous action");
+    preview.window().activate_action("preview.previous", None).expect("the previous action");
     assert!(matches!(interactive_rx.try_recv(), Ok(AccountCommand::FetchAttachment { part, .. }) if part.part_number == "2"));
     resolve_preview_fetch(&state, &inbox, Uid(7), "2", Err("The server said no"));
     assert_eq!(preview.visible_page().as_deref(), Some("status"));
     assert_eq!(preview.status_title(), "Couldn't load the attachment");
 
     // Stepping on while a fetch is pending, then closing, leaves nothing behind.
-    preview.dialog().activate_action("preview.next", None).expect("the next action");
+    preview.window().activate_action("preview.next", None).expect("the next action");
     assert_eq!(state.borrow().pending_previews.len(), 0, "part 3's bytes are kept, so nothing is fetched");
-    preview.dialog().activate_action("preview.previous", None).expect("the previous action");
+    preview.window().activate_action("preview.previous", None).expect("the previous action");
     assert_eq!(state.borrow().pending_previews.len(), 1);
-    // `closed` only fires for a presented dialog, as it always is in the app.
+    // Closing only releases a presented preview, as it always is in the app.
     let window = adw::Window::new();
     preview.present(&window);
-    preview.dialog().force_close();
+    preview.window().close();
     assert!(state.borrow().pending_previews.is_empty(), "closing forgets the request");
     window.destroy();
 

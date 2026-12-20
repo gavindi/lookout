@@ -75,6 +75,11 @@
     <color type="primary" scheme_preference="dark">#006cb7</color>
   </branding>
   <releases>
+    <release version="0.9.328" date="2026-12-20">
+      <description>
+        <p>An attachment preview now opens in a window of its own that you can move without moving the main window, and you can keep using the main window while it is open. Its title starts with "Preview", so it is clear you are looking at a preview rather than the file opened in another app.</p>
+      </description>
+    </release>
     <release version="0.9.327" date="2026-12-20">
       <description>
         <p>The To, Cc, Bcc and Subject fields of a new message are now one underlined line each, so it is clear where to type an address. The To button opens the address book, and the Cc and Bcc links at the end of the To line each add a line of their own, with a button that opens the address book for that line.</p>

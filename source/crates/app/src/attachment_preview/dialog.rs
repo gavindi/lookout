@@ -1,8 +1,10 @@
 //! The attachment preview dialog (item 7.3.3).
 //!
-//! One `adw::Dialog` per preview, presented on whatever window the
-//! attachment was clicked in (reading pane, popped-out message, conversation
-//! card). It steps through the message's attachments with ◀ ▶ and shows each
+//! One window per preview, kept above whatever window the attachment was
+//! clicked in (reading pane, popped-out message, conversation card). It is a
+//! real window, not an `adw::Dialog` drawn inside its parent, and it is not
+//! modal (GNOME attaches modal dialogs to their parent), so it moves on its
+//! own and the main window stays usable behind it. It steps through the message's attachments with ◀ ▶ and shows each
 //! one as an image, PDF pages, plain text, or - for anything it can't draw -
 //! a status page offering Open and Save.
 //!
@@ -60,7 +62,7 @@ pub(crate) struct PreviewCallbacks {
     pub(crate) open: FileAction,
     pub(crate) open_with: FileAction,
     pub(crate) save: FileAction,
-    /// The dialog closed; a fetch still in flight for it is no longer
+    /// The preview closed; a fetch still in flight for it is no longer
     /// wanted.
     pub(crate) closed: Box<dyn Fn(&AttachmentPreview)>,
 }
@@ -80,6 +82,14 @@ pub(crate) fn text_for_preview(part: &BodyPart, bytes: &[u8]) -> (String, bool) 
     (text, truncated)
 }
 
+/// The window's and header's title for an attachment called `name`. It says
+/// "Preview" first, so the window reads as a preview (not the file opened in
+/// an app) in its header, the taskbar and the window switcher, and the word
+/// stays visible when a long name is cut short.
+pub(crate) fn preview_title(name: &str) -> String {
+    format!("Preview \u{2014} {name}")
+}
+
 /// The header subtitle: size and type.
 fn subtitle(part: &BodyPart) -> String {
     let content_type = part.content_type.trim();
@@ -87,14 +97,14 @@ fn subtitle(part: &BodyPart) -> String {
     format!("{}  ·  {content_type}", human_size(part.size.into()))
 }
 
-/// A handle on one open preview. Cheap to clone; the dialog stays alive while
+/// A handle on one open preview. Cheap to clone; the window stays alive while
 /// it is shown, whether or not a handle is kept.
 #[derive(Clone)]
 pub(crate) struct AttachmentPreview {
     inner: Rc<Inner>,
 }
 
-/// A handle that doesn't keep the dialog alive - what a pending fetch holds.
+/// A handle that doesn't keep the window alive - what a pending fetch holds.
 #[derive(Clone)]
 pub(crate) struct WeakAttachmentPreview(Weak<Inner>);
 
@@ -110,7 +120,7 @@ impl WeakAttachmentPreview {
 }
 
 struct Inner {
-    dialog: adw::Dialog,
+    window: adw::Window,
     title: adw::WindowTitle,
     actions: gio::SimpleActionGroup,
     stack: gtk::Stack,
@@ -128,13 +138,14 @@ struct Inner {
     generation: Cell<u64>,
     bytes: RefCell<VecDeque<(String, Rc<[u8]>)>>,
     callbacks: PreviewCallbacks,
-    /// Keeps the dialog alive while it is presented; cleared on `closed`.
+    /// Keeps the preview alive while it is presented; cleared when it closes.
     keep_alive: RefCell<Option<Rc<Inner>>>,
-    /// The window presented on and its `unrealize`/`destroy` handlers: a
-    /// window destroyed under an open preview never lets the dialog emit
-    /// `closed`, so the preview releases itself then too. `gtk_window_destroy`
-    /// unrealizes at once (hiding doesn't), while `destroy` waits for the last
-    /// reference, so both are watched.
+    /// The window presented over and its `unrealize`/`destroy` handlers: a
+    /// parent destroyed under an open preview takes the preview window with
+    /// it (`destroy-with-parent`) without a `close-request`, so the preview
+    /// releases itself then too. `gtk_window_destroy` unrealizes at once
+    /// (hiding doesn't), while `destroy` waits for the last reference, so
+    /// both are watched.
     parent_window: RefCell<Option<(glib::WeakRef<gtk::Window>, Vec<glib::SignalHandlerId>)>>,
 }
 
@@ -145,7 +156,11 @@ impl AttachmentPreview {
         assert!(!items.is_empty(), "a preview needs at least one attachment");
         let start = start.min(items.len() - 1);
 
-        let dialog = adw::Dialog::builder().content_width(900).content_height(700).build();
+        // A window of its own, not modal: GNOME's window manager attaches a
+        // modal dialog to its parent, so dragging one moves the main window
+        // too. Transient for the main window once presented, so it stays
+        // above it, and destroyed with it.
+        let window = adw::Window::builder().default_width(900).default_height(700).modal(false).destroy_with_parent(true).build();
         let title = adw::WindowTitle::new("", "");
         let header = adw::HeaderBar::new();
         header.set_title_widget(Some(&title));
@@ -245,19 +260,25 @@ impl AttachmentPreview {
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
         toolbar.set_content(Some(&stack));
-        dialog.set_child(Some(&toolbar));
+        window.set_content(Some(&toolbar));
 
         let actions = gio::SimpleActionGroup::new();
-        dialog.insert_action_group("preview", Some(&actions));
+        window.insert_action_group("preview", Some(&actions));
 
+        // Escape closes it, as it closed the dialog it replaces.
         let shortcuts = gtk::ShortcutController::new();
-        for (trigger, action) in [("Left", "preview.previous"), ("Right", "preview.next"), ("<Control>s", "preview.save")] {
+        for (trigger, action) in [
+            ("Left", "preview.previous"),
+            ("Right", "preview.next"),
+            ("<Control>s", "preview.save"),
+            ("Escape", "window.close"),
+        ] {
             shortcuts.add_shortcut(gtk::Shortcut::new(gtk::ShortcutTrigger::parse_string(trigger), Some(gtk::NamedAction::new(action))));
         }
-        dialog.add_controller(shortcuts);
+        window.add_controller(shortcuts);
 
         let inner = Rc::new(Inner {
-            dialog,
+            window,
             title,
             actions,
             stack,
@@ -281,21 +302,23 @@ impl AttachmentPreview {
         PdfView::connect_scrolling(&inner);
         {
             let weak = Rc::downgrade(&inner);
-            inner.dialog.connect_closed(move |_| {
+            inner.window.connect_close_request(move |_| {
                 if let Some(inner) = weak.upgrade() {
                     Inner::release(&inner);
                 }
+                glib::Propagation::Proceed
             });
         }
         Inner::show(&inner, start);
         AttachmentPreview { inner }
     }
 
-    /// Presents the dialog over `parent`'s window and keeps it alive until it
-    /// closes.
+    /// Presents the preview window above `parent`'s window and keeps it
+    /// alive until it closes.
     pub(crate) fn present(&self, parent: &impl IsA<gtk::Widget>) {
         *self.inner.keep_alive.borrow_mut() = Some(self.inner.clone());
         if let Some(window) = parent.as_ref().root().and_downcast::<gtk::Window>() {
+            self.inner.window.set_transient_for(Some(&window));
             let release = {
                 let weak = Rc::downgrade(&self.inner);
                 move |_: &gtk::Window| {
@@ -311,7 +334,7 @@ impl AttachmentPreview {
                 }
             }
         }
-        self.inner.dialog.present(Some(parent));
+        self.inner.window.present();
     }
 
     pub(crate) fn downgrade(&self) -> WeakAttachmentPreview {
@@ -319,8 +342,8 @@ impl AttachmentPreview {
     }
 
     #[cfg(test)]
-    pub(crate) fn dialog(&self) -> &adw::Dialog {
-        &self.inner.dialog
+    pub(crate) fn window(&self) -> &adw::Window {
+        &self.inner.window
     }
 
     /// The attachment on screen.
@@ -431,15 +454,15 @@ impl Inner {
         );
         add(
             "open",
-            Box::new(|inner| inner.with_bytes(|inner, part, bytes| (inner.callbacks.open)(inner.dialog.upcast_ref(), part, bytes))),
+            Box::new(|inner| inner.with_bytes(|inner, part, bytes| (inner.callbacks.open)(inner.window.upcast_ref(), part, bytes))),
         );
         add(
             "open-with",
-            Box::new(|inner| inner.with_bytes(|inner, part, bytes| (inner.callbacks.open_with)(inner.dialog.upcast_ref(), part, bytes))),
+            Box::new(|inner| inner.with_bytes(|inner, part, bytes| (inner.callbacks.open_with)(inner.window.upcast_ref(), part, bytes))),
         );
         add(
             "save",
-            Box::new(|inner| inner.with_bytes(|inner, part, bytes| (inner.callbacks.save)(inner.dialog.upcast_ref(), part, bytes))),
+            Box::new(|inner| inner.with_bytes(|inner, part, bytes| (inner.callbacks.save)(inner.window.upcast_ref(), part, bytes))),
         );
     }
 
@@ -478,9 +501,10 @@ impl Inner {
 
         let part = inner.current_part().clone();
         let name = crate::window::attachment_display_name(&part);
-        inner.title.set_title(&name);
+        let title = preview_title(&name);
+        inner.title.set_title(&title);
         inner.title.set_subtitle(&subtitle(&part));
-        inner.dialog.set_title(&name);
+        inner.window.set_title(Some(&title));
         inner.set_enabled("previous", index > 0);
         inner.set_enabled("next", index + 1 < inner.items.len());
 
@@ -889,7 +913,7 @@ mod tests {
         assert_eq!(preview.visible_page().as_deref(), Some("text"));
         let buffer = preview.inner.text_view.buffer();
         assert_eq!(buffer.text(&buffer.start_iter(), &buffer.end_iter(), false), "hello, preview");
-        assert!(!preview.inner.text_note.is_visible());
+        assert!(!preview.inner.text_note.get_visible());
         // Save uses the bytes the dialog already has.
         activate(&preview, "save");
         assert_eq!(calls.borrow().saved, vec![("2".to_string(), b"hello, preview".to_vec())]);
@@ -921,7 +945,7 @@ mod tests {
         let preview = AttachmentPreview::new(vec![part("4", "application/zip", "bundle.zip")], 0, PreviewCaps::default(), callbacks(&calls));
         preview.deliver("4", b"PK\x03\x04".to_vec());
         assert_eq!(preview.visible_page().as_deref(), Some("status"));
-        assert!(preview.inner.status_buttons.is_visible());
+        assert!(preview.inner.status_buttons.get_visible());
         activate(&preview, "open");
         assert_eq!(calls.borrow().opened, vec!["4".to_string()]);
         // A broken image lands on the same page.
@@ -932,7 +956,7 @@ mod tests {
         let preview = AttachmentPreview::new(vec![part("6", "text/plain", "gone.txt")], 0, PreviewCaps::default(), callbacks(&calls));
         preview.fail("6", "The server said no");
         assert_eq!(preview.visible_page().as_deref(), Some("status"));
-        assert!(!preview.inner.status_buttons.is_visible());
+        assert!(!preview.inner.status_buttons.get_visible());
         assert!(!enabled(&preview, "open"));
     }
 
@@ -962,7 +986,8 @@ mod tests {
         assert_eq!(calls.borrow().fetched.len(), 2);
         let buffer = preview.inner.text_view.buffer();
         assert_eq!(buffer.text(&buffer.start_iter(), &buffer.end_iter(), false), "first");
-        assert_eq!(preview.inner.title.title(), "a.txt");
+        assert_eq!(preview.inner.title.title(), "Preview \u{2014} a.txt", "the header says it's a preview");
+        assert_eq!(preview.window().title().as_deref(), Some("Preview \u{2014} a.txt"), "so does the window title");
     }
 
     #[test]
@@ -993,8 +1018,9 @@ mod tests {
         assert_eq!(preview.inner.status.title(), "This PDF is password-protected");
     }
 
-    /// A window destroyed under an open preview releases it, even if the
-    /// dialog never gets to emit `closed`.
+    /// A window destroyed under an open preview releases it, even though the
+    /// preview window, destroyed with its parent, never gets a
+    /// `close-request`.
     #[test]
     fn destroying_the_window_releases_the_preview() {
         if !crate::gtk_test::gtk_ready() {
@@ -1006,19 +1032,19 @@ mod tests {
         window.present();
         let preview = AttachmentPreview::new(vec![part("2", "text/plain", "a.txt")], 0, PreviewCaps::default(), callbacks(&calls));
         preview.present(&window);
-        let watched = [("dialog", weak(&preview.inner.dialog)), ("text view", weak(&preview.inner.text_view))];
+        let watched = [("window", weak(&preview.inner.window)), ("text view", weak(&preview.inner.text_view))];
         let weak_preview = preview.downgrade();
         drop(preview);
         window.destroy();
         assert!(weak_preview.upgrade().is_none(), "the preview lets go with its window");
         assert_eq!(calls.borrow().closed, 1, "the owner forgets its fetch");
-        // The dialog was never closed, so it goes with the window itself.
+        // The preview was never closed, so it goes with its parent.
         drop(window);
         crate::gtk_test::assert_freed(&watched);
     }
 
     #[test]
-    fn dropped_preview_dialog_is_freed() {
+    fn closed_preview_window_is_freed() {
         if !crate::gtk_test::gtk_ready() {
             return;
         }
@@ -1029,7 +1055,7 @@ mod tests {
         preview.deliver("2", b"text".to_vec());
         preview.present(&window);
         let watched = [
-            ("dialog", weak(&preview.inner.dialog)),
+            ("window", weak(&preview.inner.window)),
             ("text view", weak(&preview.inner.text_view)),
             ("picture", weak(&preview.inner.picture)),
         ];
@@ -1038,10 +1064,48 @@ mod tests {
         drop(preview);
         assert!(weak_preview.upgrade().is_some(), "an open preview stays alive");
         // ...until it closes.
-        weak_preview.upgrade().unwrap().dialog().force_close();
+        weak_preview.upgrade().unwrap().window().close();
         assert_eq!(calls.borrow().closed, 1);
         assert!(weak_preview.upgrade().is_none(), "a closed preview lets go");
         window.destroy();
         crate::gtk_test::assert_freed(&watched);
+    }
+
+    /// The preview is a window of its own: a separate toplevel above the
+    /// window it was opened from, and not modal, so moving it doesn't move
+    /// the main window (an `adw::Dialog` is drawn inside its parent, and
+    /// GNOME attaches modal dialogs to theirs). Escape's `window.close`
+    /// closes and frees it.
+    #[test]
+    fn preview_is_a_movable_window_of_its_own() {
+        if !crate::gtk_test::gtk_ready() {
+            return;
+        }
+        use crate::gtk_test::weak;
+        let calls = Rc::new(RefCell::new(Calls::default()));
+        let parent = adw::Window::new();
+        parent.present();
+        let preview = AttachmentPreview::new(vec![part("2", "text/plain", "a.txt")], 0, PreviewCaps::default(), callbacks(&calls));
+        preview.deliver("2", b"text".to_vec());
+        preview.present(&parent);
+        let window = preview.window().clone();
+        assert!(gtk::Window::list_toplevels().contains(window.upcast_ref::<gtk::Widget>()), "a toplevel of its own");
+        assert_ne!(window.upcast_ref::<gtk::Window>(), parent.upcast_ref::<gtk::Window>());
+        assert_eq!(
+            window.transient_for().as_ref(),
+            Some(parent.upcast_ref::<gtk::Window>()),
+            "kept above the window it opened from"
+        );
+        assert!(!window.is_modal(), "a modal window would move with its parent");
+        let watched = [("window", weak(&window)), ("text view", weak(&preview.inner.text_view))];
+        let weak_preview = preview.downgrade();
+        drop(preview);
+
+        window.activate_action("window.close", None).expect("Escape's action");
+        assert_eq!(calls.borrow().closed, 1, "closing releases the preview");
+        assert!(weak_preview.upgrade().is_none());
+        drop(window);
+        crate::gtk_test::assert_freed(&watched);
+        parent.destroy();
     }
 }
