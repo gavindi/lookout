@@ -267,6 +267,18 @@ impl WeakRecipientEntry {
     }
 }
 
+/// How a field is laid out (see the constructors).
+enum Layout<'a> {
+    /// `new_plain`: one line of comma-separated text after an optional caption.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Plain(&'a str),
+    /// `new`: a header row (an optional title, then any suffixes) above the
+    /// chips.
+    Stacked(&'a str),
+    /// `new_inline`: one line - the leading widget, the chips, the suffixes.
+    Inline(&'a gtk::Widget),
+}
+
 /// Callback slot for [`RecipientEntry::set_person_card_hook`]: the chip's
 /// name label and the address behind it.
 pub type PersonCardHook = Rc<dyn Fn(&gtk::Label, &EmailAddress)>;
@@ -279,7 +291,15 @@ impl RecipientEntry {
     /// A chip-mode field: each recipient is a removable pill. Used by the
     /// calendar event editor's attendees field.
     pub fn new(title: &str) -> Self {
-        Self::build(title, false)
+        Self::build(Layout::Stacked(title))
+    }
+
+    /// A chip-mode field on one line, the composer's To/Cc/Bcc layout:
+    /// `leading` (the field's address-book button, which also labels it)
+    /// first, then the chips and the text entry over an underline, then the
+    /// suffix box `add_header_suffix` fills (the To line's Cc/Bcc links).
+    pub fn new_inline(leading: &impl IsA<gtk::Widget>) -> Self {
+        Self::build(Layout::Inline(leading.as_ref()))
     }
 
     /// A plain-line field: recipients are raw comma-separated text, no
@@ -288,13 +308,51 @@ impl RecipientEntry {
     /// chip mode now (UX-42).
     #[cfg(test)]
     pub fn new_plain(title: &str) -> Self {
-        Self::build(title, true)
+        Self::build(Layout::Plain(title))
     }
 
-    fn build(title: &str, plain: bool) -> Self {
+    fn build(layout: Layout<'_>) -> Self {
         let entry = gtk::Text::builder().hexpand(true).width_request(120).build();
+        let plain = matches!(layout, Layout::Plain(_));
 
-        let (root, header, flow) = if plain {
+        let (root, header, flow) = if let Layout::Inline(leading) = layout {
+            let flow = gtk::FlowBox::builder()
+                .selection_mode(gtk::SelectionMode::None)
+                .row_spacing(4)
+                .column_spacing(4)
+                .min_children_per_line(1)
+                .max_children_per_line(64)
+                .homogeneous(false)
+                .hexpand(true)
+                .valign(gtk::Align::Center)
+                .build();
+            flow.append(&entry);
+            // A click anywhere along the line - between chips, or past the
+            // last one - puts the cursor in the entry, so the whole underline
+            // reads as the place to type. Weak: the gesture sits on the flow,
+            // which the entry's parent chain keeps alive.
+            let click = gtk::GestureClick::new();
+            {
+                let entry = entry.downgrade();
+                click.connect_released(move |_, _, _, _| {
+                    if let Some(entry) = entry.upgrade() {
+                        entry.grab_focus();
+                    }
+                });
+            }
+            flow.add_controller(click);
+            let header = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(2).valign(gtk::Align::Start).build();
+            let root = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(8)
+                .css_classes(["recipient-field-inline"])
+                .build();
+            leading.set_valign(gtk::Align::Start);
+            root.append(leading);
+            root.append(&flow);
+            root.append(&header);
+            (root, header, Some(flow))
+        } else if let Layout::Plain(title) = layout {
             let root = gtk::Box::builder()
                 .orientation(gtk::Orientation::Horizontal)
                 .spacing(6)
@@ -311,6 +369,9 @@ impl RecipientEntry {
             let header = root.clone();
             (root, header, None)
         } else {
+            let Layout::Stacked(title) = layout else {
+                unreachable!("plain and inline are handled above")
+            };
             let header = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(6).build();
             // An empty title is omitted: the compose To row labels itself via
             // the To button placed in this header with `add_header_suffix`.
@@ -400,6 +461,12 @@ impl RecipientEntry {
     /// field is created blank and prefilled afterwards) so every chip gets it.
     pub fn set_person_card_hook(&self, hook: PersonCardHook) {
         *self.person_card.borrow_mut() = Some(hook);
+    }
+
+    /// Moves keyboard focus into the field's text entry - for a Cc/Bcc line
+    /// the composer has just revealed, so typing can start at once.
+    pub fn grab_entry_focus(&self) {
+        self.entry.grab_focus();
     }
 
     /// Appends a widget after the entry, right-aligned by the entry's
@@ -1272,6 +1339,36 @@ mod tests {
             name: "Bridge Crew".to_string(),
             members: vec![EmailAddress::new("kirk@x.com"), EmailAddress::new("spock@x.com")],
         }
+    }
+
+    #[test]
+    fn inline_field_puts_leading_widget_first_and_suffixes_last() {
+        if !crate::gtk_test::gtk_ready() {
+            return;
+        }
+        let leading = gtk::Button::with_label("Cc");
+        let field = RecipientEntry::new_inline(&leading);
+        let suffix = gtk::Button::with_label("Bcc");
+        field.add_header_suffix(&suffix);
+        let root = field.widget();
+        assert_eq!(root.orientation(), gtk::Orientation::Horizontal, "one line");
+        assert!(root.has_css_class("recipient-field-inline"));
+        assert_eq!(root.first_child().as_ref(), Some(leading.upcast_ref::<gtk::Widget>()));
+        let flow = root.first_child().and_then(|w| w.next_sibling()).expect("the chips follow the leading widget");
+        assert!(flow.is::<gtk::FlowBox>());
+        let trailing = root.last_child().and_then(|w| w.downcast::<gtk::Box>().ok()).expect("a trailing suffix box");
+        assert_eq!(trailing.first_child().as_ref(), Some(suffix.upcast_ref::<gtk::Widget>()));
+    }
+
+    #[test]
+    fn inline_field_round_trips_addresses() {
+        if !crate::gtk_test::gtk_ready() {
+            return;
+        }
+        let field = RecipientEntry::new_inline(&gtk::Button::with_label("To"));
+        field.set_from_text("Ada <ada@x.com>, bob@x.com");
+        assert_eq!(field.addresses(), vec!["ada@x.com", "bob@x.com"]);
+        field.grab_entry_focus();
     }
 
     #[test]

@@ -21,3 +21,58 @@
     min-height: 18px;
     padding: 0;
 }
+
+/* The composer's To/Cc/Bcc lines and Subject (UX-42 follow-up): one
+   underlined line per field, Outlook style, so the line itself reads as
+   the place to type. The underline takes the accent colour while the
+   field has focus. */
+.compose-fields {
+    padding: 4px 8px 6px;
+}
+.recipient-field-inline {
+    padding: 6px 0 4px;
+    border-bottom: 1px solid alpha(currentColor, 0.25);
+}
+.recipient-field-inline:focus-within {
+    border-bottom-color: @accent_bg_color;
+}
+/* The field's leading button (To, Cc, Bcc): labels the line and opens
+   the address book for it. Outlined, all three the same width. */
+.compose-field-button {
+    min-width: 42px;
+    min-height: 26px;
+    padding: 0 8px;
+    border: 1px solid alpha(currentColor, 0.3);
+    border-radius: 4px;
+    background: none;
+    font-size: 0.85em;
+    font-weight: 600;
+}
+.compose-field-button:hover {
+    background-color: alpha(currentColor, 0.08);
+}
+/* The Cc/Bcc reveal links at the right end of the To line. */
+.compose-field-link {
+    min-height: 22px;
+    padding: 0 6px;
+    font-size: 0.8em;
+    opacity: 0.7;
+}
+.compose-field-link:hover {
+    opacity: 1;
+}
+.compose-subject,
+.compose-subject:focus-within {
+    min-height: 34px;
+    margin-top: 6px;
+    padding: 0;
+    border: none;
+    border-bottom: 1px solid alpha(currentColor, 0.25);
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+    outline: none;
+}
+.compose-subject:focus-within {
+    border-bottom-color: @accent_bg_color;
+}

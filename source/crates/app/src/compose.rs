@@ -1019,7 +1019,7 @@ struct AutosaveCtx {
     to_row: RecipientEntry,
     cc_row: RecipientEntry,
     bcc_row: RecipientEntry,
-    subject_row: adw::EntryRow,
+    subject_row: gtk::Entry,
     read_receipt_toggle: gtk::ToggleButton,
     delivery_receipt_toggle: gtk::ToggleButton,
     high_importance_toggle: gtk::ToggleButton,
@@ -1821,21 +1821,32 @@ pub fn build_compose_view(
     let handlers = ComposerHandlers::default();
     // Chip-mode fields (UX-42): each recipient is a removable pill, so a
     // contact list picked from the address book can render as a single
-    // expandable list chip (P-05). The To row has no caption label of its
-    // own: the To button in its header row (below) both labels the row and
-    // opens the address-book picker.
-    let to_row = RecipientEntry::new("");
+    // expandable list chip (P-05). Each field is one underlined line led by
+    // its own button - To, Cc or Bcc - which both labels the line and opens
+    // the address-book picker for it; the line itself is where addresses are
+    // typed.
+    let field_button = |label: &str| {
+        gtk::Button::builder()
+            .label(label)
+            .css_classes(["compose-field-button"])
+            .tooltip_text("Add from address book")
+            .build()
+    };
+    let to_button = field_button("To");
+    let cc_picker_button = field_button("Cc");
+    let bcc_picker_button = field_button("Bcc");
+    let to_row = RecipientEntry::new_inline(&to_button);
     if let Some(to) = &prefill.to {
         to_row.set_from_text(to);
     }
-    let cc_row = RecipientEntry::new("Cc");
+    let cc_row = RecipientEntry::new_inline(&cc_picker_button);
     let cc_prefilled = prefill.cc.as_ref().is_some_and(|cc| !cc.trim().is_empty());
     if let Some(cc) = &prefill.cc {
         cc_row.set_from_text(cc);
     }
     // Bcc is only ever prefilled when reopening a saved draft; Reply and
     // Forward can't know a blind-copy list by definition.
-    let bcc_row = RecipientEntry::new("Bcc");
+    let bcc_row = RecipientEntry::new_inline(&bcc_picker_button);
     let bcc_prefilled = prefill.bcc.as_ref().is_some_and(|bcc| !bcc.trim().is_empty());
     if let Some(bcc) = &prefill.bcc {
         bcc_row.set_from_text(bcc);
@@ -1843,64 +1854,65 @@ pub fn build_compose_view(
     for row in [&to_row, &cc_row, &bcc_row] {
         row.set_suggestion_source(suggestions.clone());
     }
-
-    // --- To/Cc/Bcc buttons: To leads the row (it doubles as the field's
-    // label, since the plain-line To field has no caption of its own) and
-    // opens the address-book picker; Cc/Bcc trail on the right, Gmail's
-    // classic reveal links, each hiding itself and showing its row once
-    // clicked. A row that already has prefilled content (e.g. Reply All's
-    // Cc list) starts shown, with its button skipped so there's nothing to
-    // click for a field the user can already see.
-    let to_button = gtk::Button::builder()
-        .label("To")
-        .css_classes(["flat"])
-        .tooltip_text("Add recipients from address book")
-        .build();
-    let cc_button = gtk::Button::builder().label("Cc").css_classes(["flat", "caption"]).tooltip_text("Show Cc").build();
-    let bcc_button = gtk::Button::builder().label("Bcc").css_classes(["flat", "caption"]).tooltip_text("Show Bcc").build();
-    to_row.add_header_suffix(&to_button);
-    to_row.add_header_suffix(&cc_button);
-    to_row.add_header_suffix(&bcc_button);
-    {
-        let to_row = to_row.clone();
+    // Each leading button opens the picker for its own line. The row is
+    // captured by the button's handler, which the composer disconnects when
+    // it closes (`ComposerHandlers`).
+    for (button, row) in [(&to_button, &to_row), (&cc_picker_button, &cc_row), (&bcc_picker_button, &bcc_row)] {
+        let row = row.clone();
+        let open_contact_picker = open_contact_picker.clone();
         handlers.track(
-            &to_button,
-            to_button.connect_clicked(move |button| {
+            button,
+            button.connect_clicked(move |button| {
                 let on_add = {
-                    let to_row = to_row.clone();
-                    Rc::new(move |picked: Vec<Suggestion>| to_row.append_suggestions(&picked))
+                    let row = row.clone();
+                    Rc::new(move |picked: Vec<Suggestion>| row.append_suggestions(&picked))
                 };
                 open_contact_picker(button.clone().upcast(), on_add);
             }),
         );
     }
+
+    // --- Cc/Bcc links at the right end of the To line: each reveals its
+    // own line below, moves the cursor into it and hides itself. A line that
+    // already has prefilled content (e.g. Reply All's Cc list) starts shown,
+    // with its link skipped so there's nothing to click for a field the user
+    // can already see.
+    let cc_button = gtk::Button::builder()
+        .label("Cc")
+        .css_classes(["flat", "compose-field-link"])
+        .tooltip_text("Add Cc recipients")
+        .valign(gtk::Align::Center)
+        .build();
+    let bcc_button = gtk::Button::builder()
+        .label("Bcc")
+        .css_classes(["flat", "compose-field-link"])
+        .tooltip_text("Add Bcc recipients")
+        .valign(gtk::Align::Center)
+        .build();
+    to_row.add_header_suffix(&cc_button);
+    to_row.add_header_suffix(&bcc_button);
     cc_row.widget().set_visible(cc_prefilled);
     cc_button.set_visible(!cc_prefilled);
     bcc_row.widget().set_visible(bcc_prefilled);
     bcc_button.set_visible(!bcc_prefilled);
-    // The buttons hide themselves through the signal's own argument; a
+    // The links hide themselves through the signal's own argument; a
     // captured clone would be a cycle that keeps the closed composer alive.
-    {
-        let cc_row = cc_row.clone();
+    for (link, row) in [(&cc_button, &cc_row), (&bcc_button, &bcc_row)] {
+        let row = row.clone();
         handlers.track(
-            &cc_button,
-            cc_button.connect_clicked(move |button| {
-                cc_row.widget().set_visible(true);
-                button.set_visible(false);
+            link,
+            link.connect_clicked(move |link| {
+                row.widget().set_visible(true);
+                link.set_visible(false);
+                row.grab_entry_focus();
             }),
         );
     }
-    {
-        let bcc_row = bcc_row.clone();
-        handlers.track(
-            &bcc_button,
-            bcc_button.connect_clicked(move |button| {
-                bcc_row.widget().set_visible(true);
-                button.set_visible(false);
-            }),
-        );
-    }
-    let subject_row = adw::EntryRow::builder().title("Subject").build();
+    let subject_row = gtk::Entry::builder()
+        .placeholder_text("Add a subject")
+        .hexpand(true)
+        .css_classes(["compose-subject"])
+        .build();
     if let Some(subject) = &prefill.subject {
         subject_row.set_text(subject);
     }
@@ -1970,11 +1982,11 @@ pub fn build_compose_view(
         }
     }
 
-    let fields_group = adw::PreferencesGroup::new();
-    fields_group.add(to_row.widget());
-    fields_group.add(cc_row.widget());
-    fields_group.add(bcc_row.widget());
-    fields_group.add(&subject_row);
+    let fields_group = gtk::Box::builder().orientation(gtk::Orientation::Vertical).css_classes(["compose-fields"]).build();
+    fields_group.append(to_row.widget());
+    fields_group.append(cc_row.widget());
+    fields_group.append(bcc_row.widget());
+    fields_group.append(&subject_row);
 
     // --- Attachments: a canonical in-session list, rendered as removable
     // chips below the fields, same repopulate-from-truth shape
@@ -3849,6 +3861,147 @@ mod tests {
             collect_widget_tree(&current, out);
             child = current.next_sibling();
         }
+    }
+
+    /// A new message's recipient fields are one line each, Outlook style:
+    /// the To line is led by an address-book button and ends in Cc/Bcc
+    /// links; a link reveals its own line, led by its own address-book
+    /// button whose picks land in that line; Subject is an underlined entry
+    /// with a placeholder rather than a titled row.
+    #[test]
+    fn new_composer_shows_one_line_recipient_fields() {
+        if !crate::gtk_test::gtk_ready() {
+            return;
+        }
+        let window = gtk::Window::new();
+        let (cmd_tx, _cmd_rx) = async_channel::unbounded::<AccountCommand>();
+        let done = Rc::new(Cell::new(false));
+        let on_done: Rc<dyn Fn()> = {
+            let done = done.clone();
+            let window = window.downgrade();
+            Rc::new(move || {
+                if let Some(window) = window.upgrade() {
+                    window.set_child(None::<&gtk::Widget>);
+                }
+                done.set(true);
+            })
+        };
+        // The picker records which button opened it and keeps the callback.
+        type Picked = Rc<RefCell<Vec<(String, Rc<dyn Fn(Vec<Suggestion>)>)>>>;
+        let picked: Picked = Rc::new(RefCell::new(Vec::new()));
+        let open_contact_picker: crate::contact_picker::ContactPickerOpener = {
+            let picked = picked.clone();
+            Rc::new(move |anchor: gtk::Widget, on_add| {
+                let label = anchor.downcast::<gtk::Button>().ok().and_then(|b| b.label()).map(|l| l.to_string()).unwrap_or_default();
+                picked.borrow_mut().push((label, on_add));
+            })
+        };
+        let (composer, editor_toolbar, draft_tx, draft_failed_tx, identities_refresh) = build_compose_view(
+            "New Message",
+            Rc::new(Vec::new),
+            Rc::new(Vec::new),
+            None,
+            Rc::new(Vec::new),
+            None,
+            None,
+            cmd_tx,
+            ComposePrefill::default(),
+            on_done,
+            true,
+            false,
+            Vec::new(),
+            false,
+            Rc::new(|_, _| {}),
+            open_contact_picker,
+            None,
+            Rc::new(|_, _| (None, None)),
+            None,
+            false,
+            crate::ribbon::RibbonStyle::new(crate::ribbon::RibbonMode::default()),
+        );
+        window.set_child(Some(&composer));
+        let mut widgets = Vec::new();
+        collect_widget_tree(composer.upcast_ref::<gtk::Widget>(), &mut widgets);
+        let button = |tooltip: &str, label: &str| {
+            widgets
+                .iter()
+                .filter_map(|w| w.clone().downcast::<gtk::Button>().ok())
+                .find(|b| b.tooltip_text().as_deref() == Some(tooltip) && b.label().as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("a {label} button with tooltip {tooltip:?}"))
+        };
+        let line_of = |button: &gtk::Button| button.parent().expect("the button sits in its line");
+        // The widget's own `visible` flag: the window is never presented, so
+        // nothing in it is visible on screen.
+        let shown = |widget: &gtk::Widget| widget.property::<bool>("visible");
+
+        let to = button("Add from address book", "To");
+        let cc = button("Add from address book", "Cc");
+        let bcc = button("Add from address book", "Bcc");
+        let subject = widgets
+            .iter()
+            .filter_map(|w| w.clone().downcast::<gtk::Entry>().ok())
+            .find(|e| e.has_css_class("compose-subject"))
+            .expect("a subject entry");
+        let cc_link = button("Add Cc recipients", "Cc");
+        let bcc_link = button("Add Bcc recipients", "Bcc");
+        assert!(line_of(&to).has_css_class("recipient-field-inline"));
+        assert_eq!(line_of(&to).first_child().as_ref(), Some(to.upcast_ref::<gtk::Widget>()), "To leads its line");
+        assert!(cc_link.is_ancestor(&line_of(&to)) && bcc_link.is_ancestor(&line_of(&to)), "the links end the To line");
+        assert!(shown(&line_of(&to)));
+        assert!(!shown(&line_of(&cc)) && !shown(&line_of(&bcc)), "Cc and Bcc start hidden");
+
+        cc_link.emit_clicked();
+        assert!(shown(&line_of(&cc)), "the Cc link reveals the Cc line");
+        assert!(!shown(cc_link.upcast_ref()), "and hides itself");
+        assert!(!shown(&line_of(&bcc)));
+
+        // The Cc line's own button opens the picker, and its picks land there.
+        cc.emit_clicked();
+        let (opened_by, on_add) = picked.borrow_mut().pop().expect("the picker opened");
+        assert_eq!(opened_by, "Cc");
+        on_add(vec![Suggestion::Address(EmailAddress::new("carol@example.com"))]);
+        drop(on_add);
+        let mut cc_widgets = Vec::new();
+        collect_widget_tree(&line_of(&cc), &mut cc_widgets);
+        assert!(
+            cc_widgets
+                .iter()
+                .filter_map(|w| w.clone().downcast::<gtk::Label>().ok())
+                .any(|l| l.label().contains("carol@example.com")),
+            "the pick is a chip in the Cc line"
+        );
+
+        assert_eq!(subject.placeholder_text().as_deref(), Some("Add a subject"));
+
+        // Closed the way the app closes it, so its editor's WebView shuts
+        // down before the test process exits.
+        let close = widgets
+            .iter()
+            .find(|w| w.tooltip_text().as_deref() == Some("Close (the draft is kept)"))
+            .and_then(|w| w.clone().downcast::<gtk::Button>().ok())
+            .expect("the composer has a Close button");
+        let watched: Vec<(&str, gtk::glib::WeakRef<gtk::glib::Object>)> = widgets.iter().map(|w| (w.type_().name(), crate::gtk_test::weak(w))).collect();
+        drop(widgets);
+        // Revealing Cc moved the keyboard focus into the composer. A composer
+        // closed while one of its fields holds the window's focus is not
+        // freed (true before this layout too: focusing Subject has the same
+        // effect), so the focus is handed back first; this test is about the
+        // layout, and `closed_composer_is_freed` covers the close path.
+        gtk::prelude::GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+        close.emit_clicked();
+        let context = gtk::glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done.get() && std::time::Instant::now() < deadline {
+            context.iteration(true);
+        }
+        assert!(done.get(), "Close reached on_done");
+        // Nothing of the composer may outlive the test: its WebView aborts
+        // the process at exit otherwise.
+        drop((to, cc, bcc, cc_link, bcc_link, subject, close, cc_widgets));
+        picked.borrow_mut().clear();
+        drop((composer, editor_toolbar, draft_tx, draft_failed_tx, identities_refresh));
+        crate::gtk_test::assert_freed(&watched);
+        window.destroy();
     }
 
     /// A composer closed with its Close button is freed with everything in it:
