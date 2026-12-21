@@ -1,7 +1,7 @@
 {
     "app-id": "io.github.gavindi.Lookout",
     "runtime": "org.gnome.Platform",
-    "runtime-version": "49",
+    "runtime-version": "51",
     "sdk": "org.gnome.Sdk",
     "sdk-extensions": [
         "org.freedesktop.Sdk.Extension.rust-stable"
@@ -21,15 +21,12 @@
 
         "--talk-name=org.gnome.evolution.dataserver.*",
 
-        "--talk-name=org.freedesktop.portal.Background",
-
         "--talk-name=org.kde.StatusNotifierWatcher",
 
         "--talk-name=org.gnome.Settings",
         "--talk-name=org.gnome.ControlCenter",
 
-        "--talk-name=ca.desrt.dconf",
-        "--filesystem=xdg-run/dconf"
+        "--metadata=X-DConf=migrate-path=/io/github/gavindi/Lookout/"
     ],
     "build-options": {
         "append-path": "/usr/lib/sdk/rust-stable/bin",
@@ -104,7 +101,7 @@
                     "type": "dir",
                     "path": "..",
                     "dest": ".",
-                    "exclude": ["target", ".git"]
+                    "skip": ["target", ".git"]
                 },
                 "cargo-sources.json"
             ]

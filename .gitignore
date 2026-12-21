@@ -6,6 +6,14 @@ examples/
 source/target/
 target/
 
+# Local Flatpak builds (`flathub-build` run from source/flatpak/).
+# `cargo-sources.json` is generated from source/Cargo.lock, so it isn't tracked.
+source/flatpak/builddir/
+source/flatpak/repo/
+source/flatpak/.flatpak-builder/
+source/flatpak/cargo-sources.json
+*.flatpak
+
 #Temporary Files
 *.lock
 *.tmp

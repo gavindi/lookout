@@ -31,7 +31,7 @@ Office document preview is never offered in the Flatpak: it would have to start 
 
 ## To build the bundle locally
 
-`flatpak-builder` is not part of this repo's dev environment, and building also needs the `org.gnome.Sdk//49` + `org.freedesktop.Sdk.Extension.rust-stable` runtimes installed (`flatpak install org.gnome.Sdk//49 org.freedesktop.Sdk.Extension.rust-stable//49`). Once those exist:
+`flatpak-builder` is not part of this repo's dev environment, and building also needs the `org.gnome.Sdk//51` + `org.freedesktop.Sdk.Extension.rust-stable//26.08` runtimes installed (`flatpak install org.gnome.Sdk//51 org.freedesktop.Sdk.Extension.rust-stable//26.08`). Once those exist:
 
 ```
 flatpak-builder --user --install build-dir source/flatpak/io.github.gavindi.Lookout.json
