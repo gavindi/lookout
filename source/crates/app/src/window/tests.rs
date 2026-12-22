@@ -208,6 +208,43 @@ fn outbox_view_title_names_all_accounts() {
     assert_eq!(current_view_title(&state), ("Outbox".to_string(), "All accounts".to_string()));
 }
 
+/// A changed outbox count rebuilds the folder tree through
+/// `folder_tree_refresh`, and `rebuild_folder_tree` borrows the state
+/// mutably. `refresh_outbox_ui` used to call the hook while still holding a
+/// shared borrow, which panicked and ended that account's event loop.
+#[test]
+fn outbox_count_change_refreshes_folder_tree_without_panicking() {
+    let account = AccountId("acc".into());
+    let state = test_state(vec![(account.clone(), Vec::new())]);
+    let refreshed = Rc::new(Cell::new(0));
+    {
+        let weak = Rc::downgrade(&state);
+        let refreshed = refreshed.clone();
+        state.borrow_mut().folder_tree_refresh = Some(Rc::new(move || {
+            let state = weak.upgrade().expect("state outlives the hook");
+            // What `rebuild_folder_tree` does first.
+            state.borrow_mut().favorite_display_order = Vec::new();
+            refreshed.set(refreshed.get() + 1);
+        }));
+    }
+    state.borrow_mut().outbox.insert(account, vec![outbox_item(1, chrono::Utc::now(), false)]);
+    refresh_outbox_ui(&state);
+    assert_eq!(state.borrow().outbox_count, 1);
+    assert_eq!(refreshed.get(), 1, "a changed count rebuilds the folder tree");
+    // An unchanged count leaves the tree alone.
+    refresh_outbox_ui(&state);
+    assert_eq!(refreshed.get(), 1);
+}
+
+#[test]
+fn a_panicking_event_handler_does_not_stop_the_next_one() {
+    let account = AccountId("acc".into());
+    let handled = Cell::new(false);
+    assert!(!guard_event("mail", &account, || panic!("handler bug")));
+    assert!(guard_event("mail", &account, || handled.set(true)));
+    assert!(handled.get(), "the event after a panicking one is still handled");
+}
+
 #[test]
 fn folder_tree_signature_tracks_the_unread_count() {
     let account = AccountId("acc".into());

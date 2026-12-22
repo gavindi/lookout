@@ -75,6 +75,11 @@
     <color type="primary" scheme_preference="dark">#006cb7</color>
   </branding>
   <releases>
+    <release version="0.9.329" date="2026-12-22">
+      <description>
+        <p>Fixed an account that stopped updating after you sent a message from it. New messages, such as the one just sent in Sent Items, then wouldn't open and showed "Message unavailable" until Lookout was restarted.</p>
+      </description>
+    </release>
     <release version="0.9.328" date="2026-12-20">
       <description>
         <p>An attachment preview now opens in a window of its own that you can move without moving the main window, and you can keep using the main window while it is open. Its title starts with "Preview", so it is clear you are looking at a preview rather than the file opened in another app.</p>

@@ -556,6 +556,28 @@ pub(crate) fn collapse_graph_todo_events(events: Vec<lookout_graph::TodoEvent>) 
     })
 }
 
+/// Runs one session event's handler, catching a panic in it. Each account's
+/// events are handled in a `glib::spawn_future_local` loop, and glib catches a
+/// panic in a spawned future by dropping the future: without this, one bad
+/// handler would end that account's loop for good, and every later event
+/// (bodies, new mail, sync results) would go unanswered until a restart.
+/// The panic is logged and the loop moves on to the next event. Returns
+/// whether the handler finished normally.
+pub(crate) fn guard_event(source: &str, account: &dyn std::fmt::Display, handle: impl FnOnce()) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(handle)) {
+        Ok(()) => true,
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("(no message)");
+            tracing::error!(source, %account, "an event handler panicked; carrying on with the next event: {message}");
+            false
+        }
+    }
+}
+
 pub(crate) fn collapse_subscription_events(events: Vec<SubscriptionSessionEvent>) -> Vec<SubscriptionSessionEvent> {
     collapse_last_wins(events, |event| match event {
         SubscriptionSessionEvent::SubscriptionsUpdated { month, .. } => Some(SnapshotKey::Subscriptions(*month)),
@@ -599,443 +621,500 @@ pub(crate) fn spawn_account_event_loop(
                 batch.push(next);
             }
             for event in collapse_account_events(batch) {
-                match event {
-                    AccountEvent::ConnectionStateChanged(ConnectionState::Error { message, retryable }) => {
-                        // Retryable failures are warnings: the session reconnects
-                        // itself with backoff, so they must not pop a toast on
-                        // every attempt. Only non-retryable (fatal) errors surface.
-                        if !retryable {
-                            let title = glib::markup_escape_text(&format!("{}: {message}", account_label(&state, &account_id)));
-                            toast_overlay.add_toast(adw::Toast::new(&title));
-                        }
-                        // A dropped connection while an uncached body was still
-                        // loading is why that message never arrived: surface the
-                        // unavailable page now instead of leaving the pane
-                        // spinning until the fetch timeout fires.
-                        let pending = state.borrow().pending_body_request.clone();
-                        if let Some((mailbox, uid)) = pending.filter(|(m, _)| mailbox_account_id(m).as_ref() == Some(&account_id)) {
-                            show_body_fetch_error(&state, &reading_stack, mailbox, uid);
-                        }
-                    }
-                    AccountEvent::ConnectionStateChanged(_) => {}
-                    AccountEvent::FoldersUpdated(folders) => {
-                        let reset_mailboxes = {
-                            let mut st = state.borrow_mut();
-                            let reset = st
-                                .accounts
-                                .get(&account_id)
-                                .map(|handle| uidvalidity_changes(&handle.folders, &folders))
-                                .unwrap_or_default();
-                            if let Some(handle) = st.accounts.get_mut(&account_id) {
-                                handle.folders = folders;
+                guard_event("mail", &account_id, || {
+                    match event {
+                        AccountEvent::ConnectionStateChanged(ConnectionState::Error { message, retryable }) => {
+                            // Retryable failures are warnings: the session reconnects
+                            // itself with backoff, so they must not pop a toast on
+                            // every attempt. Only non-retryable (fatal) errors surface.
+                            if !retryable {
+                                let title = glib::markup_escape_text(&format!("{}: {message}", account_label(&state, &account_id)));
+                                toast_overlay.add_toast(adw::Toast::new(&title));
                             }
-                            reset
-                        };
-                        if !reset_mailboxes.is_empty() {
-                            // A UIDVALIDITY reset renumbers the mailbox: the
-                            // cached bodies for these ids belong to different
-                            // messages now, so never serve them by UID again.
-                            let mut st = state.borrow_mut();
-                            for mailbox in &reset_mailboxes {
-                                st.body_cache.remove_mailbox(mailbox);
+                            // A dropped connection while an uncached body was still
+                            // loading is why that message never arrived: surface the
+                            // unavailable page now instead of leaving the pane
+                            // spinning until the fetch timeout fires.
+                            let pending = state.borrow().pending_body_request.clone();
+                            if let Some((mailbox, uid)) = pending.filter(|(m, _)| mailbox_account_id(m).as_ref() == Some(&account_id)) {
+                                show_body_fetch_error(&state, &reading_stack, mailbox, uid);
                             }
                         }
-                        // Fresh folder list means the account just (re)connected;
-                        // any sync requests it left unanswered are dead - clear
-                        // them so a later request for the same mailbox isn't
-                        // wrongly suppressed by an entry that'll never resolve.
-                        clear_account_syncing(&state, &account_id);
-                        // This is also `request_account_refresh`'s own answer
-                        // (a `Refresh` command relists before resyncing), and
-                        // - like `syncing` above - a reconnect kills any
-                        // `Refresh` this account had outstanding, so either
-                        // way there's nothing left to dedupe against.
-                        state.borrow_mut().refreshing.remove(&account_id);
-                        // Fresh folder list also means a brand-new session: re-send
-                        // the stored prefetch policy (Config → Advanced →
-                        // "Aggressive prefetch") so a reconnect never leaves the
-                        // session on the cooperative default when the user enabled
-                        // aggressive prefetch.
-                        {
-                            let policy = state.borrow().settings.prefetch_policy();
-                            if let Some(handle) = state.borrow().accounts.get(&account_id) {
-                                let _ = handle.cmd_tx.send_blocking(lookout_mail::session::AccountCommand::SetPrefetchPolicy(policy));
+                        AccountEvent::ConnectionStateChanged(_) => {}
+                        AccountEvent::FoldersUpdated(folders) => {
+                            let reset_mailboxes = {
+                                let mut st = state.borrow_mut();
+                                let reset = st
+                                    .accounts
+                                    .get(&account_id)
+                                    .map(|handle| uidvalidity_changes(&handle.folders, &folders))
+                                    .unwrap_or_default();
+                                if let Some(handle) = st.accounts.get_mut(&account_id) {
+                                    handle.folders = folders;
+                                }
+                                reset
+                            };
+                            if !reset_mailboxes.is_empty() {
+                                // A UIDVALIDITY reset renumbers the mailbox: the
+                                // cached bodies for these ids belong to different
+                                // messages now, so never serve them by UID again.
+                                let mut st = state.borrow_mut();
+                                for mailbox in &reset_mailboxes {
+                                    st.body_cache.remove_mailbox(mailbox);
+                                }
+                            }
+                            // Fresh folder list means the account just (re)connected;
+                            // any sync requests it left unanswered are dead - clear
+                            // them so a later request for the same mailbox isn't
+                            // wrongly suppressed by an entry that'll never resolve.
+                            clear_account_syncing(&state, &account_id);
+                            // This is also `request_account_refresh`'s own answer
+                            // (a `Refresh` command relists before resyncing), and
+                            // - like `syncing` above - a reconnect kills any
+                            // `Refresh` this account had outstanding, so either
+                            // way there's nothing left to dedupe against.
+                            state.borrow_mut().refreshing.remove(&account_id);
+                            // Fresh folder list also means a brand-new session: re-send
+                            // the stored prefetch policy (Config → Advanced →
+                            // "Aggressive prefetch") so a reconnect never leaves the
+                            // session on the cooperative default when the user enabled
+                            // aggressive prefetch.
+                            {
+                                let policy = state.borrow().settings.prefetch_policy();
+                                if let Some(handle) = state.borrow().accounts.get(&account_id) {
+                                    let _ = handle.cmd_tx.send_blocking(lookout_mail::session::AccountCommand::SetPrefetchPolicy(policy));
+                                }
+                            }
+                            rebuild_folder_tree(&state, &folder_selection, &folder_scroller);
+                            // Folder names and account labels only exist once this
+                            // event lands, so a view restored before it (or adopted by
+                            // the race below) gets its header filled in here.
+                            refresh_list_header(&state, &list_header);
+                            // The dashboard's mail stats follow the folder syncs.
+                            dashboard_refresh();
+                            // A reconnect can clear the open mailbox's `syncing` entry
+                            // (its old request is dead) without ever answering it -
+                            // don't leave the spinner running for a request that will
+                            // never land.
+                            refresh_message_loading_state(&state, &message_list, &message_list_stack);
+                            // A reconnect also means a body fetch that failed while
+                            // the connection was down can be retried: re-arm it
+                            // automatically so the message loads once connectivity
+                            // is back, without the user having to press Retry.
+                            let failed = state.borrow().body_fetch_error.clone();
+                            if let Some((mailbox, uid)) = failed.filter(|(m, _)| mailbox_account_id(m).as_ref() == Some(&account_id)) {
+                                request_body_fetch(&state, &worker, &reading_stack, &message_header, mailbox, uid);
                             }
                         }
-                        rebuild_folder_tree(&state, &folder_selection, &folder_scroller);
-                        // Folder names and account labels only exist once this
-                        // event lands, so a view restored before it (or adopted by
-                        // the race below) gets its header filled in here.
-                        refresh_list_header(&state, &list_header);
-                        // The dashboard's mail stats follow the folder syncs.
-                        dashboard_refresh();
-                        // A reconnect can clear the open mailbox's `syncing` entry
-                        // (its old request is dead) without ever answering it -
-                        // don't leave the spinner running for a request that will
-                        // never land.
-                        refresh_message_loading_state(&state, &message_list, &message_list_stack);
-                        // A reconnect also means a body fetch that failed while
-                        // the connection was down can be retried: re-arm it
-                        // automatically so the message loads once connectivity
-                        // is back, without the user having to press Retry.
-                        let failed = state.borrow().body_fetch_error.clone();
-                        if let Some((mailbox, uid)) = failed.filter(|(m, _)| mailbox_account_id(m).as_ref() == Some(&account_id)) {
-                            request_body_fetch(&state, &worker, &reading_stack, &message_header, mailbox, uid);
-                        }
-                    }
-                    AccountEvent::MessagesUpdated { mailbox, mut messages } => {
-                        // This is the authoritative live-sync landing. Bump the
-                        // mailbox's epoch first so any off-thread cache read
-                        // still in flight for it (dispatched before this sync
-                        // returned, so it holds a stale window) is discarded
-                        // rather than repainting the list over these messages.
-                        {
-                            let mut st = state.borrow_mut();
-                            *st.mailbox_sync_epoch.entry(mailbox.clone()).or_insert(0) += 1;
-                        }
-                        // A sync can land for reasons unrelated to a pending
-                        // optimistic removal/flag-toggle (see the IDLE-vs-
-                        // command race in session.rs) and carry stale state
-                        // for a uid this client already acted on locally -
-                        // reconcile against the stash instead of trusting
-                        // every sync as automatically authoritative.
-                        reconcile_optimistic_removals(&state, &mailbox, &mut messages);
-                        reconcile_optimistic_flag_changes(&state, &message_list, &mailbox, &mut messages);
-                        reconcile_optimistic_pinned_changes(&state, &message_list, &mailbox, &mut messages);
-                        // The sync this mailbox was asked for (if any) has landed.
-                        set_mailbox_syncing(&state, &mailbox, false);
-                        // A sync means the envelope cache this dashboard reads
-                        // changed - repaint its mail sections. (The calendar
-                        // sections repaint via their own event loops.)
-                        dashboard_refresh();
-                        // While a search is active the results list owns the
-                        // pane: a background sync repopulating it would clobber
-                        // the results with the folder's full set. Still fold
-                        // inbox syncs into the unified snapshot so exiting search
-                        // restores fresh data.
-                        if state.borrow().search_active {
-                            let mut st = state.borrow_mut();
-                            let in_unified_set = st
-                                .accounts
-                                .values()
-                                .any(|h| h.folders.iter().any(|m| m.id == mailbox && matches!(m.role, MailboxRole::Inbox)));
-                            if in_unified_set {
-                                st.unified_snapshots.insert(mailbox, crate::message_list::share_for_list(messages));
+                        AccountEvent::MessagesUpdated { mailbox, mut messages } => {
+                            // This is the authoritative live-sync landing. Bump the
+                            // mailbox's epoch first so any off-thread cache read
+                            // still in flight for it (dispatched before this sync
+                            // returned, so it holds a stale window) is discarded
+                            // rather than repainting the list over these messages.
+                            {
+                                let mut st = state.borrow_mut();
+                                *st.mailbox_sync_epoch.entry(mailbox.clone()).or_insert(0) += 1;
                             }
-                            continue;
-                        }
-                        // Decide whether this mailbox belongs to the view on
-                        // screen, folding its payload into the unified snapshot
-                        // when in "All Inboxes" mode. On fresh startup (nothing
-                        // selected yet) the first inbox sync is still adopted as
-                        // the default single-mailbox view, matching the old
-                        // race-first behavior.
-                        let (display, single_messages, adopted, unified_slice) = {
-                            let mut st = state.borrow_mut();
-                            if matches!(st.mail_view, MailView::UnifiedInbox) {
-                                // Only accept mailboxes that are actually part
-                                // of the unified set (each account's Inbox) - a
-                                // stale resync from a mailbox the user last had
-                                // open in single-view must not leak into the
-                                // merged list.
+                            // A sync can land for reasons unrelated to a pending
+                            // optimistic removal/flag-toggle (see the IDLE-vs-
+                            // command race in session.rs) and carry stale state
+                            // for a uid this client already acted on locally -
+                            // reconcile against the stash instead of trusting
+                            // every sync as automatically authoritative.
+                            reconcile_optimistic_removals(&state, &mailbox, &mut messages);
+                            reconcile_optimistic_flag_changes(&state, &message_list, &mailbox, &mut messages);
+                            reconcile_optimistic_pinned_changes(&state, &message_list, &mailbox, &mut messages);
+                            // The sync this mailbox was asked for (if any) has landed.
+                            set_mailbox_syncing(&state, &mailbox, false);
+                            // A sync means the envelope cache this dashboard reads
+                            // changed - repaint its mail sections. (The calendar
+                            // sections repaint via their own event loops.)
+                            dashboard_refresh();
+                            // While a search is active the results list owns the
+                            // pane: a background sync repopulating it would clobber
+                            // the results with the folder's full set. Still fold
+                            // inbox syncs into the unified snapshot so exiting search
+                            // restores fresh data.
+                            if state.borrow().search_active {
+                                let mut st = state.borrow_mut();
                                 let in_unified_set = st
                                     .accounts
                                     .values()
                                     .any(|h| h.folders.iter().any(|m| m.id == mailbox && matches!(m.role, MailboxRole::Inbox)));
-                                // `unified_snapshots` and `message_list`'s own
-                                // merged `truth` are independently maintained
-                                // (the former is what the 3 full-rebuild call
-                                // sites - disconnect, exit_search,
-                                // enter_unified_inbox - read from), so both need
-                                // this account's new snapshot; the clones here
-                                // are O(this account's messages), not O(every
-                                // account's).
-                                let unified_slice = if in_unified_set {
-                                    // Interned against what the list already
-                                    // shows, so the snapshot and the list keep
-                                    // sharing one copy of every unchanged
-                                    // message.
-                                    let shared = message_list.intern(crate::message_list::share_for_list(messages));
-                                    st.unified_snapshots.insert(mailbox.clone(), shared.clone());
-                                    Some(shared)
+                                if in_unified_set {
+                                    st.unified_snapshots.insert(mailbox, crate::message_list::share_for_list(messages));
+                                }
+                                return;
+                            }
+                            // Decide whether this mailbox belongs to the view on
+                            // screen, folding its payload into the unified snapshot
+                            // when in "All Inboxes" mode. On fresh startup (nothing
+                            // selected yet) the first inbox sync is still adopted as
+                            // the default single-mailbox view, matching the old
+                            // race-first behavior.
+                            let (display, single_messages, adopted, unified_slice) = {
+                                let mut st = state.borrow_mut();
+                                if matches!(st.mail_view, MailView::UnifiedInbox) {
+                                    // Only accept mailboxes that are actually part
+                                    // of the unified set (each account's Inbox) - a
+                                    // stale resync from a mailbox the user last had
+                                    // open in single-view must not leak into the
+                                    // merged list.
+                                    let in_unified_set = st
+                                        .accounts
+                                        .values()
+                                        .any(|h| h.folders.iter().any(|m| m.id == mailbox && matches!(m.role, MailboxRole::Inbox)));
+                                    // `unified_snapshots` and `message_list`'s own
+                                    // merged `truth` are independently maintained
+                                    // (the former is what the 3 full-rebuild call
+                                    // sites - disconnect, exit_search,
+                                    // enter_unified_inbox - read from), so both need
+                                    // this account's new snapshot; the clones here
+                                    // are O(this account's messages), not O(every
+                                    // account's).
+                                    let unified_slice = if in_unified_set {
+                                        // Interned against what the list already
+                                        // shows, so the snapshot and the list keep
+                                        // sharing one copy of every unchanged
+                                        // message.
+                                        let shared = message_list.intern(crate::message_list::share_for_list(messages));
+                                        st.unified_snapshots.insert(mailbox.clone(), shared.clone());
+                                        Some(shared)
+                                    } else {
+                                        None
+                                    };
+                                    (in_unified_set, None, false, unified_slice)
                                 } else {
-                                    None
-                                };
-                                (in_unified_set, None, false, unified_slice)
-                            } else {
-                                // Nothing selected yet: adopt whichever account's
-                                // initial inbox sync lands first as the default
-                                // view, rather than leaving the message list empty
-                                // until the user clicks a folder. Unless a
-                                // remembered view is still pending restore - that
-                                // takes priority over the race, so a slow account
-                                // can't steal the pane away from the user's last
-                                // folder. Whichever connected account happens to
-                                // finish its first sync first wins this race - an
-                                // acceptable, benign nondeterminism for Phase 1.
-                                let adopted = st.current_mailbox.is_none() && !st.restore_pending;
-                                if adopted {
-                                    st.current_account = Some(account_id.clone());
-                                    st.current_mailbox = Some(mailbox.clone());
+                                    // Nothing selected yet: adopt whichever account's
+                                    // initial inbox sync lands first as the default
+                                    // view, rather than leaving the message list empty
+                                    // until the user clicks a folder. Unless a
+                                    // remembered view is still pending restore - that
+                                    // takes priority over the race, so a slow account
+                                    // can't steal the pane away from the user's last
+                                    // folder. Whichever connected account happens to
+                                    // finish its first sync first wins this race - an
+                                    // acceptable, benign nondeterminism for Phase 1.
+                                    let adopted = st.current_mailbox.is_none() && !st.restore_pending;
+                                    if adopted {
+                                        st.current_account = Some(account_id.clone());
+                                        st.current_mailbox = Some(mailbox.clone());
+                                    }
+                                    let is_current = st.current_mailbox.as_ref() == Some(&mailbox);
+                                    (is_current, is_current.then_some(messages), adopted, None)
                                 }
-                                let is_current = st.current_mailbox.as_ref() == Some(&mailbox);
-                                (is_current, is_current.then_some(messages), adopted, None)
+                            };
+                            // The adopt-first path picked a default view; name it in
+                            // the list header.
+                            if adopted {
+                                refresh_list_header(&state, &list_header);
                             }
-                        };
-                        // The adopt-first path picked a default view; name it in
-                        // the list header.
-                        if adopted {
-                            refresh_list_header(&state, &list_header);
-                        }
-                        if display {
-                            let (key, descending) = current_sort(&state);
-                            match single_messages {
-                                Some(messages) => message_list.repopulate(messages, key, descending),
-                                None => {
-                                    // `display` in the unified branch is exactly
-                                    // `in_unified_set`, which is also what gates
-                                    // `unified_slice` being `Some` above - so
-                                    // this arm (single-view's `single_messages`
-                                    // is always `Some`) only runs when it's set.
-                                    let slice = unified_slice.expect("display && single_messages.is_none() implies unified branch set unified_slice");
-                                    message_list.repopulate_unified_slice(&mailbox, slice, key, descending);
+                            if display {
+                                let (key, descending) = current_sort(&state);
+                                match single_messages {
+                                    Some(messages) => message_list.repopulate(messages, key, descending),
+                                    None => {
+                                        // `display` in the unified branch is exactly
+                                        // `in_unified_set`, which is also what gates
+                                        // `unified_slice` being `Some` above - so
+                                        // this arm (single-view's `single_messages`
+                                        // is always `Some`) only runs when it's set.
+                                        let slice = unified_slice.expect("display && single_messages.is_none() implies unified branch set unified_slice");
+                                        message_list.repopulate_unified_slice(&mailbox, slice, key, descending);
+                                    }
                                 }
                             }
+                            // Re-check now that `repopulate`/`repopulate_unified_slice`
+                            // (if this mailbox was the one on screen) has actually
+                            // landed - checking right after `set_mailbox_syncing`
+                            // above would still see the pre-sync (often empty) list
+                            // and briefly flash the "empty" state before the real
+                            // content arrives.
+                            refresh_message_loading_state(&state, &message_list, &message_list_stack);
                         }
-                        // Re-check now that `repopulate`/`repopulate_unified_slice`
-                        // (if this mailbox was the one on screen) has actually
-                        // landed - checking right after `set_mailbox_syncing`
-                        // above would still see the pre-sync (often empty) list
-                        // and briefly flash the "empty" state before the real
-                        // content arrives.
-                        refresh_message_loading_state(&state, &message_list, &message_list_stack);
-                    }
-                    // The shared `sync_mailbox` fires this at the start of
-                    // every full envelope re-sync it does, for any trigger -
-                    // an explicit request is only one of them (IDLE pushes,
-                    // moves, flag/keyword changes, snoozes, drafts, sends,
-                    // and `Refresh` all resync the open mailbox too). Folded
-                    // straight into `syncing` rather than a separate set
-                    // (unlike `prefetching` below): this is exactly the same
-                    // kind of activity `request_mailbox_sync` already tracks
-                    // there, just from more triggers, so deduping a fresh
-                    // explicit request against one already in flight for any
-                    // reason is correct - the in-flight round trip answers
-                    // both. The matching "finished" signal is the mailbox's
-                    // next `MessagesUpdated`, handled above.
-                    AccountEvent::MailboxSyncStarted { mailbox } => {
-                        set_mailbox_syncing(&state, &mailbox, true);
-                    }
-                    // The background body prefetch is otherwise silent (it
-                    // only warms the body cache, never touches the message
-                    // list), so `syncing`'s folder-pane spinner is its only
-                    // UI surface - `prefetching` is a separate set from
-                    // `syncing` rather than folding into it, so a mailbox
-                    // mid-prefetch can never suppress a real
-                    // `request_mailbox_sync` dedup check for the same
-                    // mailbox (see `set_mailbox_prefetching`).
-                    AccountEvent::PrefetchStarted { mailbox } => {
-                        set_mailbox_prefetching(&state, &mailbox, true);
-                    }
-                    AccountEvent::PrefetchFinished { mailbox } => {
-                        set_mailbox_prefetching(&state, &mailbox, false);
-                    }
-                    AccountEvent::PreviewsFetched { mailbox, previews, mentions } => {
-                        // Keep the unified-view snapshot current regardless of
-                        // what's on screen - it's what the 3 full-rebuild call
-                        // sites (disconnect, exit_search, enter_unified_inbox)
-                        // read from.
-                        if let Some(snapshot) = state.borrow_mut().unified_snapshots.get_mut(&mailbox) {
-                            for m in snapshot.iter_mut() {
-                                if let Some(p) = previews.get(&m.uid) {
-                                    std::sync::Arc::make_mut(m).preview = Some(p.clone());
-                                }
-                                if let Some(mentions) = mentions.get(&m.uid) {
-                                    std::sync::Arc::make_mut(m).mentions = *mentions;
+                        // The shared `sync_mailbox` fires this at the start of
+                        // every full envelope re-sync it does, for any trigger -
+                        // an explicit request is only one of them (IDLE pushes,
+                        // moves, flag/keyword changes, snoozes, drafts, sends,
+                        // and `Refresh` all resync the open mailbox too). Folded
+                        // straight into `syncing` rather than a separate set
+                        // (unlike `prefetching` below): this is exactly the same
+                        // kind of activity `request_mailbox_sync` already tracks
+                        // there, just from more triggers, so deduping a fresh
+                        // explicit request against one already in flight for any
+                        // reason is correct - the in-flight round trip answers
+                        // both. The matching "finished" signal is the mailbox's
+                        // next `MessagesUpdated`, handled above.
+                        AccountEvent::MailboxSyncStarted { mailbox } => {
+                            set_mailbox_syncing(&state, &mailbox, true);
+                        }
+                        // The background body prefetch is otherwise silent (it
+                        // only warms the body cache, never touches the message
+                        // list), so `syncing`'s folder-pane spinner is its only
+                        // UI surface - `prefetching` is a separate set from
+                        // `syncing` rather than folding into it, so a mailbox
+                        // mid-prefetch can never suppress a real
+                        // `request_mailbox_sync` dedup check for the same
+                        // mailbox (see `set_mailbox_prefetching`).
+                        AccountEvent::PrefetchStarted { mailbox } => {
+                            set_mailbox_prefetching(&state, &mailbox, true);
+                        }
+                        AccountEvent::PrefetchFinished { mailbox } => {
+                            set_mailbox_prefetching(&state, &mailbox, false);
+                        }
+                        AccountEvent::PreviewsFetched { mailbox, previews, mentions } => {
+                            // Keep the unified-view snapshot current regardless of
+                            // what's on screen - it's what the 3 full-rebuild call
+                            // sites (disconnect, exit_search, enter_unified_inbox)
+                            // read from.
+                            if let Some(snapshot) = state.borrow_mut().unified_snapshots.get_mut(&mailbox) {
+                                for m in snapshot.iter_mut() {
+                                    if let Some(p) = previews.get(&m.uid) {
+                                        std::sync::Arc::make_mut(m).preview = Some(p.clone());
+                                    }
+                                    if let Some(mentions) = mentions.get(&m.uid) {
+                                        std::sync::Arc::make_mut(m).mentions = *mentions;
+                                    }
                                 }
                             }
-                        }
-                        // Mirrors MessagesUpdated's search-active early-out:
-                        // the results list owns the pane during a search.
-                        if state.borrow().search_active {
-                            continue;
-                        }
-                        let display = {
-                            let st = state.borrow();
-                            match st.mail_view {
-                                MailView::UnifiedInbox => st
-                                    .accounts
-                                    .values()
-                                    .any(|h| h.folders.iter().any(|m| m.id == mailbox && matches!(m.role, MailboxRole::Inbox))),
-                                _ => st.current_mailbox.as_ref() == Some(&mailbox),
+                            // Mirrors MessagesUpdated's search-active early-out:
+                            // the results list owns the pane during a search.
+                            if state.borrow().search_active {
+                                return;
                             }
-                        };
-                        if display {
-                            patch_previews(&state, &message_list, &mailbox, &previews, &mentions);
+                            let display = {
+                                let st = state.borrow();
+                                match st.mail_view {
+                                    MailView::UnifiedInbox => st
+                                        .accounts
+                                        .values()
+                                        .any(|h| h.folders.iter().any(|m| m.id == mailbox && matches!(m.role, MailboxRole::Inbox))),
+                                    _ => st.current_mailbox.as_ref() == Some(&mailbox),
+                                }
+                            };
+                            if display {
+                                patch_previews(&state, &message_list, &mailbox, &previews, &mentions);
+                            }
                         }
-                    }
-                    AccountEvent::NewMessages { mailbox, messages } => {
-                        // Desktop notification for genuinely-new unread mail
-                        // (`session.rs` already excludes a mailbox's first-ever
-                        // sync). Gated by the settings toggle and the mailbox's
-                        // role (only Inbox/Custom are worth notifying about - see
-                        // `should_notify_role`). Fires even if the window is
-                        // already focused on this exact mailbox - the message
-                        // just arrived and the list may not have repainted yet,
-                        // so the notification is still useful.
-                        if state.borrow().settings.get_bool(crate::settings::MAIL_NOTIFICATIONS_ENABLED) {
-                            let mailbox_info = state.borrow().accounts.get(&account_id).and_then(|h| h.folders.iter().find(|f| f.id == mailbox).cloned());
-                            if let Some(mailbox_info) = mailbox_info {
-                                if crate::mail_notifications::should_notify_role(mailbox_info.role) {
-                                    crate::mail_notifications::show_new_mail_notification(&app, &mailbox_info.name, &mailbox, &messages);
+                        AccountEvent::NewMessages { mailbox, messages } => {
+                            // Desktop notification for genuinely-new unread mail
+                            // (`session.rs` already excludes a mailbox's first-ever
+                            // sync). Gated by the settings toggle and the mailbox's
+                            // role (only Inbox/Custom are worth notifying about - see
+                            // `should_notify_role`). Fires even if the window is
+                            // already focused on this exact mailbox - the message
+                            // just arrived and the list may not have repainted yet,
+                            // so the notification is still useful.
+                            if state.borrow().settings.get_bool(crate::settings::MAIL_NOTIFICATIONS_ENABLED) {
+                                let mailbox_info = state.borrow().accounts.get(&account_id).and_then(|h| h.folders.iter().find(|f| f.id == mailbox).cloned());
+                                if let Some(mailbox_info) = mailbox_info {
+                                    if crate::mail_notifications::should_notify_role(mailbox_info.role) {
+                                        crate::mail_notifications::show_new_mail_notification(&app, &mailbox_info.name, &mailbox, &messages);
+                                    }
                                 }
                             }
                         }
-                    }
-                    AccountEvent::NewMailArrived { mailbox, messages } => {
-                        // Client rules (item 2.5 / M-14) run on genuinely-new
-                        // arriving Inbox mail. See `rules::run_client_rules`.
-                        crate::rules::run_client_rules(&state, &account_id, &mailbox, &messages);
-                        // Blocked senders (item 2.9 / M-17) always apply, even
-                        // when the rules master switch is off.
-                        crate::rules::enforce_blocked_senders(&state, &account_id, &mailbox, &messages);
-                        // Ignored conversations (item 2.8 / M-20) always apply
-                        // too, and silently.
-                        crate::rules::enforce_ignored_threads(&state, &account_id, &mailbox, &messages);
-                    }
-                    AccountEvent::SieveAdvertised(advertised) => {
-                        // Remember whether this account's server offers
-                        // ManageSieve, so the rules UI can offer the Sieve
-                        // backend (item 2.5).
-                        if let Some(handle) = state.borrow_mut().accounts.get_mut(&account_id) {
-                            handle.sieve_advertised = advertised;
+                        AccountEvent::NewMailArrived { mailbox, messages } => {
+                            // Client rules (item 2.5 / M-14) run on genuinely-new
+                            // arriving Inbox mail. See `rules::run_client_rules`.
+                            crate::rules::run_client_rules(&state, &account_id, &mailbox, &messages);
+                            // Blocked senders (item 2.9 / M-17) always apply, even
+                            // when the rules master switch is off.
+                            crate::rules::enforce_blocked_senders(&state, &account_id, &mailbox, &messages);
+                            // Ignored conversations (item 2.8 / M-20) always apply
+                            // too, and silently.
+                            crate::rules::enforce_ignored_threads(&state, &account_id, &mailbox, &messages);
                         }
-                        if advertised {
-                            // Push any Sieve rules now that the server is
-                            // reachable, and ask which vacation extensions the
-                            // automatic-replies settings can rely on (item 2.11).
-                            push_sieve_script(&state);
-                            if let Some(handle) = state.borrow().accounts.get(&account_id) {
-                                let _ = handle.cmd_tx.send_blocking(AccountCommand::FetchSieveCapabilities);
+                        AccountEvent::SieveAdvertised(advertised) => {
+                            // Remember whether this account's server offers
+                            // ManageSieve, so the rules UI can offer the Sieve
+                            // backend (item 2.5).
+                            if let Some(handle) = state.borrow_mut().accounts.get_mut(&account_id) {
+                                handle.sieve_advertised = advertised;
                             }
-                            // A Sieve account's automatic replies read from
-                            // `settings.json`, so the banner can settle now.
-                            refresh_automatic_replies_ui(&state);
+                            if advertised {
+                                // Push any Sieve rules now that the server is
+                                // reachable, and ask which vacation extensions the
+                                // automatic-replies settings can rely on (item 2.11).
+                                push_sieve_script(&state);
+                                if let Some(handle) = state.borrow().accounts.get(&account_id) {
+                                    let _ = handle.cmd_tx.send_blocking(AccountCommand::FetchSieveCapabilities);
+                                }
+                                // A Sieve account's automatic replies read from
+                                // `settings.json`, so the banner can settle now.
+                                refresh_automatic_replies_ui(&state);
+                            }
                         }
-                    }
-                    AccountEvent::SieveScriptUpdated => {
-                        toast_overlay.add_toast(adw::Toast::new("Server script updated"));
-                    }
-                    AccountEvent::SieveFailed { message } => {
-                        toast_overlay.add_toast(adw::Toast::new(&glib::markup_escape_text(&format!("Couldn't update the server script: {message}"))));
-                    }
-                    AccountEvent::SieveCapabilities {
-                        reachable,
-                        vacation,
-                        date,
-                        relational,
-                    } => {
-                        // What the account's ManageSieve server can host for
-                        // automatic replies (item 2.11); the settings dialog
-                        // reads this to decide what to offer.
-                        state.borrow_mut().sieve_support.insert(
-                            account_id.clone(),
-                            SieveVacationSupport {
-                                reachable,
-                                vacation,
-                                date,
-                                relational,
-                            },
-                        );
-                        // An open Automatic replies dialog is waiting on the
-                        // answer: repaint it in place.
-                        let hook = state.borrow().automatic_replies_dialog_refresh.clone();
-                        if let Some(hook) = hook {
-                            hook();
+                        AccountEvent::SieveScriptUpdated => {
+                            toast_overlay.add_toast(adw::Toast::new("Server script updated"));
                         }
-                    }
-                    AccountEvent::BodyFetched { mailbox, uid, body } => {
-                        // A rules-engine evaluation (item 2.5 / M-14, A5b)
-                        // waiting on this body now has what it needs.
-                        crate::rules::evaluate_deferred_rules(&state, &account_id, &mailbox, uid, &body);
-                        // Shared from here on: the cache, a waiting action, a
-                        // conversation card and the reading pane all read the
-                        // same allocation.
-                        let body = Rc::new(body);
-                        let should_render = {
-                            let mut st = state.borrow_mut();
-                            // Render if this is the request still in flight, or
-                            // if it's the message the error page is currently
-                            // showing for - a slow fetch that lands after the
-                            // timeout has already raised the error page should
-                            // still replace it with the real message.
-                            let is_current =
-                                body_request_matches(&mailbox, &uid, st.pending_body_request.as_ref()) || st.body_fetch_error.as_ref() == Some(&(mailbox.clone(), uid));
-                            tracing::debug!(
-                                ?mailbox,
-                                uid = uid.0,
-                                is_current,
-                                pending = ?st.pending_body_request,
-                                "FetchBody: BodyFetched event received"
+                        AccountEvent::SieveFailed { message } => {
+                            toast_overlay.add_toast(adw::Toast::new(&glib::markup_escape_text(&format!("Couldn't update the server script: {message}"))));
+                        }
+                        AccountEvent::SieveCapabilities {
+                            reachable,
+                            vacation,
+                            date,
+                            relational,
+                        } => {
+                            // What the account's ManageSieve server can host for
+                            // automatic replies (item 2.11); the settings dialog
+                            // reads this to decide what to offer.
+                            state.borrow_mut().sieve_support.insert(
+                                account_id.clone(),
+                                SieveVacationSupport {
+                                    reachable,
+                                    vacation,
+                                    date,
+                                    relational,
+                                },
                             );
-                            // Cache the body regardless of whether the user is
-                            // still looking at this message - a fetch that
-                            // completed after they moved on is still worth
-                            // keeping for when they come back.
-                            st.body_cache.insert(mailbox.clone(), uid, Rc::clone(&body));
-                            is_current
-                        };
-                        // A message-menu action waiting for this body (item
-                        // 1.17) runs once the borrow above is dropped.
-                        let waiter = {
-                            let mut st = state.borrow_mut();
-                            match &st.body_waiter {
-                                Some(waiter) if waiter.mailbox == mailbox && waiter.uid == uid => st.body_waiter.take(),
-                                _ => None,
+                            // An open Automatic replies dialog is waiting on the
+                            // answer: repaint it in place.
+                            let hook = state.borrow().automatic_replies_dialog_refresh.clone();
+                            if let Some(hook) = hook {
+                                hook();
                             }
-                        };
-                        let waiting_body = waiter.as_ref().map(|_| Rc::clone(&body));
-                        // A conversation card waiting on this body (item 1.7).
-                        conversation_body_arrived(&state, &mailbox, uid, Rc::clone(&body));
-                        if should_render {
-                            tracing::debug!(?mailbox, uid = uid.0, "FetchBody: body arrived on UI thread");
-                            render_body(&state, &reading_stack, &message_header, mailbox, uid, body);
                         }
-                        if let (Some(waiter), Some(body)) = (waiter, waiting_body) {
-                            (waiter.run)(body);
+                        AccountEvent::BodyFetched { mailbox, uid, body } => {
+                            // A rules-engine evaluation (item 2.5 / M-14, A5b)
+                            // waiting on this body now has what it needs.
+                            crate::rules::evaluate_deferred_rules(&state, &account_id, &mailbox, uid, &body);
+                            // Shared from here on: the cache, a waiting action, a
+                            // conversation card and the reading pane all read the
+                            // same allocation.
+                            let body = Rc::new(body);
+                            let should_render = {
+                                let mut st = state.borrow_mut();
+                                // Render if this is the request still in flight, or
+                                // if it's the message the error page is currently
+                                // showing for - a slow fetch that lands after the
+                                // timeout has already raised the error page should
+                                // still replace it with the real message.
+                                let is_current =
+                                    body_request_matches(&mailbox, &uid, st.pending_body_request.as_ref()) || st.body_fetch_error.as_ref() == Some(&(mailbox.clone(), uid));
+                                tracing::debug!(
+                                    ?mailbox,
+                                    uid = uid.0,
+                                    is_current,
+                                    pending = ?st.pending_body_request,
+                                    "FetchBody: BodyFetched event received"
+                                );
+                                // Cache the body regardless of whether the user is
+                                // still looking at this message - a fetch that
+                                // completed after they moved on is still worth
+                                // keeping for when they come back.
+                                st.body_cache.insert(mailbox.clone(), uid, Rc::clone(&body));
+                                is_current
+                            };
+                            // A message-menu action waiting for this body (item
+                            // 1.17) runs once the borrow above is dropped.
+                            let waiter = {
+                                let mut st = state.borrow_mut();
+                                match &st.body_waiter {
+                                    Some(waiter) if waiter.mailbox == mailbox && waiter.uid == uid => st.body_waiter.take(),
+                                    _ => None,
+                                }
+                            };
+                            let waiting_body = waiter.as_ref().map(|_| Rc::clone(&body));
+                            // A conversation card waiting on this body (item 1.7).
+                            conversation_body_arrived(&state, &mailbox, uid, Rc::clone(&body));
+                            if should_render {
+                                tracing::debug!(?mailbox, uid = uid.0, "FetchBody: body arrived on UI thread");
+                                render_body(&state, &reading_stack, &message_header, mailbox, uid, body);
+                            }
+                            if let (Some(waiter), Some(body)) = (waiter, waiting_body) {
+                                (waiter.run)(body);
+                            }
                         }
-                    }
-                    AccountEvent::PartFetched { mailbox, uid, part, bytes } => {
-                        // An inline `cid:` image request for this part (separate
-                        // from the strip's one-at-a-time row actions): finish the
-                        // WebKit request with the bytes. Keyed by part number and
-                        // dropped on every message change, so a hit is
-                        // authoritative - a stale part for the same number can't
-                        // linger because the map only ever holds the current
-                        // message's requests. Runs first so the strip closures
-                        // below can move `part`/`bytes` into their futures.
-                        let cid_requests = state.borrow_mut().pending_cid.remove(&(mailbox.clone(), uid, part.part_number.clone()));
-                        for cid_request in cid_requests.into_iter().flatten() {
-                            tracing::debug!(?mailbox, uid = uid.0, part = %part.part_number, bytes = bytes.len(), "cid: image bytes arrived; finishing WebKit request");
-                            let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from(&bytes));
-                            cid_request.finish(&stream, bytes.len() as i64, Some(&part.content_type));
+                        AccountEvent::PartFetched { mailbox, uid, part, bytes } => {
+                            // An inline `cid:` image request for this part (separate
+                            // from the strip's one-at-a-time row actions): finish the
+                            // WebKit request with the bytes. Keyed by part number and
+                            // dropped on every message change, so a hit is
+                            // authoritative - a stale part for the same number can't
+                            // linger because the map only ever holds the current
+                            // message's requests. Runs first so the strip closures
+                            // below can move `part`/`bytes` into their futures.
+                            let cid_requests = state.borrow_mut().pending_cid.remove(&(mailbox.clone(), uid, part.part_number.clone()));
+                            for cid_request in cid_requests.into_iter().flatten() {
+                                tracing::debug!(?mailbox, uid = uid.0, part = %part.part_number, bytes = bytes.len(), "cid: image bytes arrived; finishing WebKit request");
+                                let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from(&bytes));
+                                cid_request.finish(&stream, bytes.len() as i64, Some(&part.content_type));
+                            }
+                            // An attachment preview (item 7.3.4) waiting on this
+                            // part. Keyed on its dialog being alive, not on the
+                            // message being on screen, and the bytes stay here for
+                            // a row action or batch wanting the same part.
+                            resolve_preview_fetch(&state, &mailbox, uid, &part.part_number, Ok(&bytes));
+                            // An attachment part's bytes arrived. Only act if they
+                            // belong to the message currently on the reading pane and
+                            // to the outstanding row action - a response that lands
+                            // after the user moved on (or for a different part of the
+                            // same message) is stale and dropped with its in-flight
+                            // bookkeeping.
+                            // A "Save all" / "Download as zip" run (item 1.23) may
+                            // be collecting this part instead of a single-row
+                            // action; it takes precedence and consumes the bytes
+                            // when it does.
+                            if !advance_attachment_batch(&state, &worker, &reading_stack, &mailbox, uid, &part, &bytes) {
+                                let pending = {
+                                    let mut st = state.borrow_mut();
+                                    let on_screen = message_is_visible(&st, &mailbox, uid);
+                                    if !on_screen {
+                                        st.pending_attachment = None;
+                                        None
+                                    } else {
+                                        st.pending_attachment.take()
+                                    }
+                                };
+                                if let Some(p) = pending {
+                                    if p.mailbox == mailbox && p.uid == uid && p.part_number == part.part_number {
+                                        p.button.set_sensitive(true);
+                                        match p.action {
+                                            PendingAttachmentAction::Open => {
+                                                let window_for_open = window.clone();
+                                                let state_for_open = state.clone();
+                                                let toast_for_open = toast_overlay.clone();
+                                                glib::spawn_future_local(async move {
+                                                    open_attachment_temp(&window_for_open, &state_for_open, toast_for_open, &part, &bytes).await;
+                                                });
+                                            }
+                                            PendingAttachmentAction::OpenWith => {
+                                                let state_for_open_with = state.clone();
+                                                let toast_for_open_with = toast_overlay.clone();
+                                                glib::spawn_future_local(async move {
+                                                    open_attachment_with(&state_for_open_with, toast_for_open_with, &part, &bytes).await;
+                                                });
+                                            }
+                                            PendingAttachmentAction::Save => {
+                                                let window_for_save = window.clone();
+                                                let toast_for_save = toast_overlay.clone();
+                                                glib::spawn_future_local(async move {
+                                                    save_attachment_to_disk(&window_for_save, toast_for_save, &part, &bytes).await;
+                                                });
+                                            }
+                                        }
+                                    } else {
+                                        // Mismatched request (shouldn't happen with the
+                                        // one-at-a-time guard, but be safe).
+                                        state.borrow_mut().pending_attachment = Some(p);
+                                    }
+                                }
+                            }
                         }
-                        // An attachment preview (item 7.3.4) waiting on this
-                        // part. Keyed on its dialog being alive, not on the
-                        // message being on screen, and the bytes stay here for
-                        // a row action or batch wanting the same part.
-                        resolve_preview_fetch(&state, &mailbox, uid, &part.part_number, Ok(&bytes));
-                        // An attachment part's bytes arrived. Only act if they
-                        // belong to the message currently on the reading pane and
-                        // to the outstanding row action - a response that lands
-                        // after the user moved on (or for a different part of the
-                        // same message) is stale and dropped with its in-flight
-                        // bookkeeping.
-                        // A "Save all" / "Download as zip" run (item 1.23) may
-                        // be collecting this part instead of a single-row
-                        // action; it takes precedence and consumes the bytes
-                        // when it does.
-                        if !advance_attachment_batch(&state, &worker, &reading_stack, &mailbox, uid, &part, &bytes) {
+                        AccountEvent::PartFetchFailed {
+                            mailbox,
+                            uid,
+                            part_number,
+                            message,
+                        } => {
+                            resolve_preview_fetch(&state, &mailbox, uid, &part_number, Err(&message));
+                            // The session couldn't produce this attachment's bytes.
+                            // Restore the row's button if this is still the outstanding
+                            // request and tell the user what went wrong - never leave
+                            // it stuck.
                             let pending = {
                                 let mut st = state.borrow_mut();
                                 let on_screen = message_is_visible(&st, &mailbox, uid);
@@ -1047,522 +1126,467 @@ pub(crate) fn spawn_account_event_loop(
                                 }
                             };
                             if let Some(p) = pending {
-                                if p.mailbox == mailbox && p.uid == uid && p.part_number == part.part_number {
+                                if p.mailbox == mailbox && p.uid == uid && p.part_number == part_number {
                                     p.button.set_sensitive(true);
-                                    match p.action {
-                                        PendingAttachmentAction::Open => {
-                                            let window_for_open = window.clone();
-                                            let state_for_open = state.clone();
-                                            let toast_for_open = toast_overlay.clone();
-                                            glib::spawn_future_local(async move {
-                                                open_attachment_temp(&window_for_open, &state_for_open, toast_for_open, &part, &bytes).await;
-                                            });
-                                        }
-                                        PendingAttachmentAction::OpenWith => {
-                                            let state_for_open_with = state.clone();
-                                            let toast_for_open_with = toast_overlay.clone();
-                                            glib::spawn_future_local(async move {
-                                                open_attachment_with(&state_for_open_with, toast_for_open_with, &part, &bytes).await;
-                                            });
-                                        }
-                                        PendingAttachmentAction::Save => {
-                                            let window_for_save = window.clone();
-                                            let toast_for_save = toast_overlay.clone();
-                                            glib::spawn_future_local(async move {
-                                                save_attachment_to_disk(&window_for_save, toast_for_save, &part, &bytes).await;
-                                            });
-                                        }
-                                    }
+                                    toast_overlay.add_toast(adw::Toast::new(&glib::markup_escape_text(&message)));
                                 } else {
-                                    // Mismatched request (shouldn't happen with the
-                                    // one-at-a-time guard, but be safe).
                                     state.borrow_mut().pending_attachment = Some(p);
                                 }
                             }
-                        }
-                    }
-                    AccountEvent::PartFetchFailed {
-                        mailbox,
-                        uid,
-                        part_number,
-                        message,
-                    } => {
-                        resolve_preview_fetch(&state, &mailbox, uid, &part_number, Err(&message));
-                        // The session couldn't produce this attachment's bytes.
-                        // Restore the row's button if this is still the outstanding
-                        // request and tell the user what went wrong - never leave
-                        // it stuck.
-                        let pending = {
-                            let mut st = state.borrow_mut();
-                            let on_screen = message_is_visible(&st, &mailbox, uid);
-                            if !on_screen {
-                                st.pending_attachment = None;
-                                None
-                            } else {
-                                st.pending_attachment.take()
-                            }
-                        };
-                        if let Some(p) = pending {
-                            if p.mailbox == mailbox && p.uid == uid && p.part_number == part_number {
-                                p.button.set_sensitive(true);
-                                toast_overlay.add_toast(adw::Toast::new(&glib::markup_escape_text(&message)));
-                            } else {
-                                state.borrow_mut().pending_attachment = Some(p);
-                            }
-                        }
-                        // A "Save all" / "Download as zip" run (item 1.23)
-                        // waiting on this part gives up as a whole; a forward
-                        // (item 1.11 / C-13) still opens its composer with the
-                        // parts that did arrive, minus this failed one.
-                        let failed_batch = {
-                            let mut st = state.borrow_mut();
-                            let failed = st
-                                .pending_attachment_batch
-                                .as_ref()
-                                .is_some_and(|b| b.mailbox == mailbox && b.uid == uid && b.current == part_number);
-                            if failed {
-                                st.pending_attachment_batch.take()
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(batch) = failed_batch {
-                            let AttachmentBatch { action, collected, .. } = batch;
-                            match action {
-                                AttachmentBatchAction::Forward(fb) => {
-                                    toast_overlay.add_toast(adw::Toast::new(&glib::markup_escape_text(&format!(
-                                        "Couldn't attach one of the original's files: {message}"
-                                    ))));
-                                    open_forward_composer(&state, &worker, &reading_stack, *fb, collected);
-                                }
-                                _ => {
-                                    toast_overlay.add_toast(adw::Toast::new(&glib::markup_escape_text(&format!("Couldn't save attachments: {message}"))));
-                                }
-                            }
-                        }
-                        // The same failure for an inline `cid:` image request:
-                        // finish the WebKit request with an error so the browser
-                        // draws a broken image rather than waiting forever.
-                        let cid_requests = state.borrow_mut().pending_cid.remove(&(mailbox.clone(), uid, part_number.clone()));
-                        for cid_request in cid_requests.into_iter().flatten() {
-                            tracing::warn!(?mailbox, uid = uid.0, part = %part_number, "cid: inline image fetch failed: {message}");
-                            finish_cid_request_error(&cid_request, "the inline image could not be fetched");
-                        }
-                    }
-                    AccountEvent::RawMessageFetched { mailbox, uid, bytes } => {
-                        // A "message in new window" pop-out (item 1.9) waiting
-                        // on these bytes renders them; independent of the
-                        // export below, since both can be in flight for the
-                        // same message at once.
-                        crate::message_window::deliver_raw(&state, &mailbox, uid, &bytes);
-                        // The "Message details" dialog (item 1.10), if one is
-                        // waiting for this exact message's source.
-                        deliver_raw_to_details_dialog(&state, &mailbox, uid, &bytes);
-                        // A draft "Edit" action waiting on these bytes (item
-                        // 1.12) opens the composer prefilled from the parsed
-                        // draft.
-                        let pending_draft = {
-                            let mut st = state.borrow_mut();
-                            match st.pending_draft_open.take() {
-                                Some(pending) if pending.mailbox == mailbox && pending.uid == uid => Some(pending),
-                                other => {
-                                    st.pending_draft_open = other;
+                            // A "Save all" / "Download as zip" run (item 1.23)
+                            // waiting on this part gives up as a whole; a forward
+                            // (item 1.11 / C-13) still opens its composer with the
+                            // parts that did arrive, minus this failed one.
+                            let failed_batch = {
+                                let mut st = state.borrow_mut();
+                                let failed = st
+                                    .pending_attachment_batch
+                                    .as_ref()
+                                    .is_some_and(|b| b.mailbox == mailbox && b.uid == uid && b.current == part_number);
+                                if failed {
+                                    st.pending_attachment_batch.take()
+                                } else {
                                     None
                                 }
-                            }
-                        };
-                        if let Some(pending) = pending_draft {
-                            open_draft_composer_with_raw(&state, &worker, &reading_stack, &pending.summary, &bytes);
-                        }
-                        // A Report phishing run (item 6.7 / S-09) waiting on
-                        // these bytes: forward the message as an attachment to
-                        // the configured address, then move it to Junk. Done
-                        // before the export branch below, which moves `bytes`
-                        // into its async task.
-                        let pending_report = {
-                            let mut st = state.borrow_mut();
-                            match st.pending_report_phishing.take() {
-                                Some((m, u)) if m == mailbox && u == uid => true,
-                                other => {
-                                    st.pending_report_phishing = other;
-                                    false
-                                }
-                            }
-                        };
-                        if pending_report {
-                            let summary = message_list.find_message(&mailbox, uid);
-                            if let Some(summary) = summary {
-                                match report_phishing_message(&state, &summary, &bytes) {
-                                    Some(message) => {
-                                        let account_id = mailbox_account_id(&summary.mailbox);
-                                        let sent = account_id
-                                            .and_then(|id| state.borrow().accounts.get(&id).map(|handle| handle.cmd_tx.clone()))
-                                            .map(|cmd_tx| {
-                                                cmd_tx
-                                                    .send_blocking(AccountCommand::SendMessage {
-                                                        message: Box::new(message),
-                                                        not_before: None,
-                                                        client_token: None,
-                                                    })
-                                                    .is_ok()
-                                            })
-                                            .unwrap_or(false);
-                                        if sent {
-                                            set_junk_selection(&state, &message_list, std::slice::from_ref(&summary), true);
-                                            toast_overlay.add_toast(adw::Toast::new("Message reported as phishing"));
-                                        } else {
-                                            toast_overlay.add_toast(adw::Toast::new("Couldn't report the message: the account isn't connected"));
-                                        }
+                            };
+                            if let Some(batch) = failed_batch {
+                                let AttachmentBatch { action, collected, .. } = batch;
+                                match action {
+                                    AttachmentBatchAction::Forward(fb) => {
+                                        toast_overlay.add_toast(adw::Toast::new(&glib::markup_escape_text(&format!(
+                                            "Couldn't attach one of the original's files: {message}"
+                                        ))));
+                                        open_forward_composer(&state, &worker, &reading_stack, *fb, collected);
                                     }
-                                    None => toast_overlay.add_toast(adw::Toast::new("Set a Report phishing address in Settings first")),
+                                    _ => {
+                                        toast_overlay.add_toast(adw::Toast::new(&glib::markup_escape_text(&format!("Couldn't save attachments: {message}"))));
+                                    }
                                 }
+                            }
+                            // The same failure for an inline `cid:` image request:
+                            // finish the WebKit request with an error so the browser
+                            // draws a broken image rather than waiting forever.
+                            let cid_requests = state.borrow_mut().pending_cid.remove(&(mailbox.clone(), uid, part_number.clone()));
+                            for cid_request in cid_requests.into_iter().flatten() {
+                                tracing::warn!(?mailbox, uid = uid.0, part = %part_number, "cid: inline image fetch failed: {message}");
+                                finish_cid_request_error(&cid_request, "the inline image could not be fetched");
                             }
                         }
-                        // A rule-initiated Forward/Redirect (item 2.5 / M-14)
-                        // waiting on this message's raw bytes sends it on now.
-                        crate::rules::deliver_rule_forwards(&state, &mailbox, uid, &bytes);
-                        // A "Forward as attachment" run (item 1.11 / C-13)
-                        // waiting on these bytes opens its composer with the
-                        // whole message attached.
-                        let pending_forward = {
-                            let mut st = state.borrow_mut();
-                            match st.pending_forward_raw.take() {
-                                Some(p) if p.mailbox == mailbox && p.uid == uid => Some(p),
-                                other => {
-                                    st.pending_forward_raw = other;
-                                    None
+                        AccountEvent::RawMessageFetched { mailbox, uid, bytes } => {
+                            // A "message in new window" pop-out (item 1.9) waiting
+                            // on these bytes renders them; independent of the
+                            // export below, since both can be in flight for the
+                            // same message at once.
+                            crate::message_window::deliver_raw(&state, &mailbox, uid, &bytes);
+                            // The "Message details" dialog (item 1.10), if one is
+                            // waiting for this exact message's source.
+                            deliver_raw_to_details_dialog(&state, &mailbox, uid, &bytes);
+                            // A draft "Edit" action waiting on these bytes (item
+                            // 1.12) opens the composer prefilled from the parsed
+                            // draft.
+                            let pending_draft = {
+                                let mut st = state.borrow_mut();
+                                match st.pending_draft_open.take() {
+                                    Some(pending) if pending.mailbox == mailbox && pending.uid == uid => Some(pending),
+                                    other => {
+                                        st.pending_draft_open = other;
+                                        None
+                                    }
+                                }
+                            };
+                            if let Some(pending) = pending_draft {
+                                open_draft_composer_with_raw(&state, &worker, &reading_stack, &pending.summary, &bytes);
+                            }
+                            // A Report phishing run (item 6.7 / S-09) waiting on
+                            // these bytes: forward the message as an attachment to
+                            // the configured address, then move it to Junk. Done
+                            // before the export branch below, which moves `bytes`
+                            // into its async task.
+                            let pending_report = {
+                                let mut st = state.borrow_mut();
+                                match st.pending_report_phishing.take() {
+                                    Some((m, u)) if m == mailbox && u == uid => true,
+                                    other => {
+                                        st.pending_report_phishing = other;
+                                        false
+                                    }
+                                }
+                            };
+                            if pending_report {
+                                let summary = message_list.find_message(&mailbox, uid);
+                                if let Some(summary) = summary {
+                                    match report_phishing_message(&state, &summary, &bytes) {
+                                        Some(message) => {
+                                            let account_id = mailbox_account_id(&summary.mailbox);
+                                            let sent = account_id
+                                                .and_then(|id| state.borrow().accounts.get(&id).map(|handle| handle.cmd_tx.clone()))
+                                                .map(|cmd_tx| {
+                                                    cmd_tx
+                                                        .send_blocking(AccountCommand::SendMessage {
+                                                            message: Box::new(message),
+                                                            not_before: None,
+                                                            client_token: None,
+                                                        })
+                                                        .is_ok()
+                                                })
+                                                .unwrap_or(false);
+                                            if sent {
+                                                set_junk_selection(&state, &message_list, std::slice::from_ref(&summary), true);
+                                                toast_overlay.add_toast(adw::Toast::new("Message reported as phishing"));
+                                            } else {
+                                                toast_overlay.add_toast(adw::Toast::new("Couldn't report the message: the account isn't connected"));
+                                            }
+                                        }
+                                        None => toast_overlay.add_toast(adw::Toast::new("Set a Report phishing address in Settings first")),
+                                    }
                                 }
                             }
-                        };
-                        if let Some(pending) = pending_forward {
-                            let prefill = crate::compose::build_forward_attachment_prefill(&pending.summary, &bytes);
-                            let rich_text_default = state.borrow().rich_text_default;
-                            show_composer_in_reading_pane(
-                                &state,
-                                &worker,
-                                &reading_stack,
-                                "Forward",
-                                pending.cmd_tx,
-                                prefill,
-                                rich_text_default,
-                                pending.account_id,
-                                Some(crate::config_view::SignatureDefault::Reply),
-                            );
+                            // A rule-initiated Forward/Redirect (item 2.5 / M-14)
+                            // waiting on this message's raw bytes sends it on now.
+                            crate::rules::deliver_rule_forwards(&state, &mailbox, uid, &bytes);
+                            // A "Forward as attachment" run (item 1.11 / C-13)
+                            // waiting on these bytes opens its composer with the
+                            // whole message attached.
+                            let pending_forward = {
+                                let mut st = state.borrow_mut();
+                                match st.pending_forward_raw.take() {
+                                    Some(p) if p.mailbox == mailbox && p.uid == uid => Some(p),
+                                    other => {
+                                        st.pending_forward_raw = other;
+                                        None
+                                    }
+                                }
+                            };
+                            if let Some(pending) = pending_forward {
+                                let prefill = crate::compose::build_forward_attachment_prefill(&pending.summary, &bytes);
+                                let rich_text_default = state.borrow().rich_text_default;
+                                show_composer_in_reading_pane(
+                                    &state,
+                                    &worker,
+                                    &reading_stack,
+                                    "Forward",
+                                    pending.cmd_tx,
+                                    prefill,
+                                    rich_text_default,
+                                    pending.account_id,
+                                    Some(crate::config_view::SignatureDefault::Reply),
+                                );
+                            }
+                            // The .eml export's whole raw message arrived. Only act if
+                            // it belongs to the outstanding export request; a response
+                            // that lands after the user selected a different message
+                            // (or triggered a newer export) is stale and dropped with
+                            // its bookkeeping.
+                            let pending = {
+                                let mut st = state.borrow_mut();
+                                match st.pending_raw_message.take() {
+                                    Some(p) if p.mailbox == mailbox && p.uid == uid => Some(p),
+                                    other => {
+                                        st.pending_raw_message = other;
+                                        None
+                                    }
+                                }
+                            };
+                            if let Some(pending) = pending {
+                                let window_for_save = window.clone();
+                                let toast_for_save = toast_overlay.clone();
+                                glib::spawn_future_local(async move {
+                                    save_raw_message_to_disk(&window_for_save, toast_for_save, &pending.initial_name, &bytes).await;
+                                });
+                            }
                         }
-                        // The .eml export's whole raw message arrived. Only act if
-                        // it belongs to the outstanding export request; a response
-                        // that lands after the user selected a different message
-                        // (or triggered a newer export) is stale and dropped with
-                        // its bookkeeping.
-                        let pending = {
-                            let mut st = state.borrow_mut();
-                            match st.pending_raw_message.take() {
-                                Some(p) if p.mailbox == mailbox && p.uid == uid => Some(p),
-                                other => {
-                                    st.pending_raw_message = other;
-                                    None
+                        AccountEvent::RawMessageFetchFailed { mailbox, uid, message } => {
+                            // Tell a pop-out window (item 1.9) or the "Message
+                            // details" dialog (item 1.10) waiting on this fetch
+                            // what went wrong, so neither is left on its spinner.
+                            crate::message_window::deliver_error(&state, &mailbox, uid, &message);
+                            deliver_raw_error_to_details_dialog(&state, &mailbox, uid, &message);
+                            // A Report phishing run (item 6.7 / S-09) waiting on
+                            // this fetch fails as a whole.
+                            let report_failed = {
+                                let mut st = state.borrow_mut();
+                                match st.pending_report_phishing.take() {
+                                    Some((m, u)) if m == mailbox && u == uid => true,
+                                    other => {
+                                        st.pending_report_phishing = other;
+                                        false
+                                    }
                                 }
+                            };
+                            if report_failed {
+                                toast_overlay.add_toast(adw::Toast::new(&glib::markup_escape_text(&format!("Couldn't report the message: {message}"))));
                             }
-                        };
-                        if let Some(pending) = pending {
-                            let window_for_save = window.clone();
-                            let toast_for_save = toast_overlay.clone();
-                            glib::spawn_future_local(async move {
-                                save_raw_message_to_disk(&window_for_save, toast_for_save, &pending.initial_name, &bytes).await;
-                            });
+                            // A rule-initiated Forward/Redirect waiting on the same
+                            // fetch fails with it.
+                            crate::rules::fail_rule_forwards(&state, &mailbox, uid, &message);
+                            // A "Forward as attachment" run (item 1.11 / C-13)
+                            // waiting on the same fetch fails as a whole.
+                            let forward_failed = {
+                                let mut st = state.borrow_mut();
+                                match st.pending_forward_raw.take() {
+                                    Some(pending) if pending.mailbox == mailbox && pending.uid == uid => true,
+                                    other => {
+                                        st.pending_forward_raw = other;
+                                        false
+                                    }
+                                }
+                            };
+                            if forward_failed {
+                                toast_overlay.add_toast(adw::Toast::new(&glib::markup_escape_text(&format!("Couldn't forward the message: {message}"))));
+                            }
+                            // A draft "Edit" action (item 1.12) waiting on the
+                            // same fetch: drop back to the empty pane and say why.
+                            let draft_pending = {
+                                let mut st = state.borrow_mut();
+                                match st.pending_draft_open.take() {
+                                    Some(pending) if pending.mailbox == mailbox && pending.uid == uid => true,
+                                    other => {
+                                        st.pending_draft_open = other;
+                                        false
+                                    }
+                                }
+                            };
+                            if draft_pending {
+                                reading_stack.set_visible_child_name("empty");
+                                toast_overlay.add_toast(adw::Toast::new(&glib::markup_escape_text(&format!("Couldn't open the draft: {message}"))));
+                            }
+                            // The session couldn't produce the raw message. Clear the
+                            // pending export (so a later click can retry) and tell the
+                            // user what went wrong - never leave it stuck.
+                            let pending = {
+                                let mut st = state.borrow_mut();
+                                match st.pending_raw_message.take() {
+                                    Some(p) if p.mailbox == mailbox && p.uid == uid => Some(p),
+                                    other => {
+                                        st.pending_raw_message = other;
+                                        None
+                                    }
+                                }
+                            };
+                            if pending.is_some() {
+                                toast_overlay.add_toast(adw::Toast::new(&glib::markup_escape_text(&message)));
+                            }
                         }
-                    }
-                    AccountEvent::RawMessageFetchFailed { mailbox, uid, message } => {
-                        // Tell a pop-out window (item 1.9) or the "Message
-                        // details" dialog (item 1.10) waiting on this fetch
-                        // what went wrong, so neither is left on its spinner.
-                        crate::message_window::deliver_error(&state, &mailbox, uid, &message);
-                        deliver_raw_error_to_details_dialog(&state, &mailbox, uid, &message);
-                        // A Report phishing run (item 6.7 / S-09) waiting on
-                        // this fetch fails as a whole.
-                        let report_failed = {
-                            let mut st = state.borrow_mut();
-                            match st.pending_report_phishing.take() {
-                                Some((m, u)) if m == mailbox && u == uid => true,
-                                other => {
-                                    st.pending_report_phishing = other;
-                                    false
-                                }
+                        // The message was persisted to the local outbox (item 0.3).
+                        // The "Sending: …" toast was already shown when Send was
+                        // clicked; bind it to the outbox row so its Undo can
+                        // cancel it and `OutboxSent`/`OutboxFailed` retract it. A
+                        // scheduled send (item 1.14) will also use this to show a
+                        // "Scheduled for …" bar.
+                        AccountEvent::OutboxQueued { id, client_token, .. } => {
+                            if let Some(client_token) = client_token {
+                                bind_pending_send(&state, &account_id, client_token, id);
                             }
-                        };
-                        if report_failed {
-                            toast_overlay.add_toast(adw::Toast::new(&glib::markup_escape_text(&format!("Couldn't report the message: {message}"))));
                         }
-                        // A rule-initiated Forward/Redirect waiting on the same
-                        // fetch fails with it.
-                        crate::rules::fail_rule_forwards(&state, &mailbox, uid, &message);
-                        // A "Forward as attachment" run (item 1.11 / C-13)
-                        // waiting on the same fetch fails as a whole.
-                        let forward_failed = {
-                            let mut st = state.borrow_mut();
-                            match st.pending_forward_raw.take() {
-                                Some(pending) if pending.mailbox == mailbox && pending.uid == uid => true,
-                                other => {
-                                    st.pending_forward_raw = other;
-                                    false
-                                }
+                        // Only a composer send gets "Message sent": read receipts
+                        // and invitation replies announce themselves when sent.
+                        AccountEvent::OutboxSent { id } => {
+                            if take_pending_send(&state, &account_id, id, None).is_some() {
+                                toast_overlay.add_toast(adw::Toast::new("Message sent"));
                             }
-                        };
-                        if forward_failed {
-                            toast_overlay.add_toast(adw::Toast::new(&glib::markup_escape_text(&format!("Couldn't forward the message: {message}"))));
                         }
-                        // A draft "Edit" action (item 1.12) waiting on the
-                        // same fetch: drop back to the empty pane and say why.
-                        let draft_pending = {
-                            let mut st = state.borrow_mut();
-                            match st.pending_draft_open.take() {
-                                Some(pending) if pending.mailbox == mailbox && pending.uid == uid => true,
-                                other => {
-                                    st.pending_draft_open = other;
-                                    false
-                                }
+                        // Undo send (item 1.13) or schedule send's "Cancel send" /
+                        // "Edit" (item 1.14) withdrew the message: reopen it -
+                        // from the in-memory copy when this run started the send,
+                        // else from the outbox payload the event carries.
+                        AccountEvent::OutboxCancelled { id, message } => {
+                            if let Some(pending) = take_pending_send(&state, &account_id, id, None) {
+                                toast_overlay.add_toast(adw::Toast::new("Sending cancelled"));
+                                reopen_undone_send(&state, &worker, &reading_stack, &account_id, &pending.message);
+                            } else if let Some(prefill) = message.as_deref().and_then(crate::compose::build_outbox_prefill) {
+                                toast_overlay.add_toast(adw::Toast::new("Sending cancelled"));
+                                reopen_withdrawn_send(&state, &worker, &reading_stack, &account_id, prefill);
                             }
-                        };
-                        if draft_pending {
-                            reading_stack.set_visible_child_name("empty");
-                            toast_overlay.add_toast(adw::Toast::new(&glib::markup_escape_text(&format!("Couldn't open the draft: {message}"))));
                         }
-                        // The session couldn't produce the raw message. Clear the
-                        // pending export (so a later click can retry) and tell the
-                        // user what went wrong - never leave it stuck.
-                        let pending = {
-                            let mut st = state.borrow_mut();
-                            match st.pending_raw_message.take() {
-                                Some(p) if p.mailbox == mailbox && p.uid == uid => Some(p),
-                                other => {
-                                    st.pending_raw_message = other;
-                                    None
-                                }
+                        // Undo came too late - the message had already gone out
+                        // (its `OutboxSent` arrived first and said so).
+                        AccountEvent::OutboxCancelFailed { .. } => {
+                            toast_overlay.add_toast(adw::Toast::new("Too late to undo: the message was already sent"));
+                        }
+                        AccountEvent::OutboxFailed { id, client_token, message } => {
+                            take_pending_send(&state, &account_id, id, client_token);
+                            toast_overlay.add_toast(adw::Toast::new(&glib::markup_escape_text(&message)));
+                            // The toast above is enough while the window is focused;
+                            // a desktop notification is for when the user isn't
+                            // looking, so a failed send doesn't go unnoticed.
+                            if !window.is_active() && state.borrow().settings.get_bool(crate::settings::MAIL_NOTIFICATIONS_ENABLED) {
+                                crate::mail_notifications::show_send_failed_notification(&app, &account_id, &message);
                             }
-                        };
-                        if pending.is_some() {
+                        }
+                        // The outbox changed (item 1.14): repaint the scheduled-
+                        // messages banner and dialog, and a scheduled draft's bar.
+                        AccountEvent::OutboxContents { items } => {
+                            state.borrow_mut().outbox.insert(account_id.clone(), items);
+                            refresh_outbox_ui(&state);
+                            let is_rendered_draft = state.borrow().rendered_draft.is_some();
+                            refresh_draft_banner(&state, &reading_stack, is_rendered_draft);
+                        }
+                        AccountEvent::DraftSaved { message_id } => {
+                            // Relay the confirmation to whichever composer is open;
+                            // it decides whether the id is its own.
+                            if let Some(tx) = state.borrow().draft_saved_tx.clone() {
+                                let _ = tx.try_send(message_id);
+                            }
+                        }
+                        AccountEvent::DraftSaveFailed { message_id, message } => {
+                            // Work Offline's autosave refusal (M-40): the composer
+                            // keeps its text and updates its status label.
+                            if let Some(tx) = state.borrow().draft_save_failed_tx.clone() {
+                                let _ = tx.try_send((message_id, message));
+                            }
+                        }
+                        // Every move path already showed its "… / Undo" toast
+                        // the moment it was clicked (item 1.13); a second
+                        // "Deleted"/"Moved" toast once the server confirms would
+                        // only queue up behind it and bury the Undo.
+                        AccountEvent::MessageMoved { .. } => {}
+                        AccountEvent::MoveFailed { mailbox, uids, role, message } => {
+                            // The move actually failed server-side, so put back
+                            // exactly the rows `optimistic_remove_messages` hid for
+                            // this attempt - the row must not stay gone for a move
+                            // that never happened.
+                            restore_optimistic_removals(&state, &message_list, &mailbox, &uids);
+                            let verb = match role {
+                                MailboxRole::Trash => "delete",
+                                MailboxRole::Archive => "archive",
+                                MailboxRole::Junk => "report as junk",
+                                _ => "move",
+                            };
+                            let title = glib::markup_escape_text(&format!("Couldn't {verb}: {message}"));
+                            toast_overlay.add_toast(adw::Toast::new(&title));
+                        }
+                        AccountEvent::StoreFlagsFailed { mailbox, uids, message } => {
+                            // The flag change actually failed server-side, so put
+                            // back exactly the summaries `optimistic_toggle_read`/
+                            // `optimistic_toggle_pinned` patched for this attempt -
+                            // each restore is a no-op if this failure wasn't from
+                            // that particular toggle to begin with.
+                            restore_optimistic_flag_changes(&state, &message_list, &mailbox, &uids);
+                            restore_optimistic_pinned_changes(&state, &message_list, &mailbox, &uids);
+                            refresh_mark_read_button(&mark_read_button, &message_list);
+                            // Reverts the click handler's optimistic icon flip back
+                            // to whatever the (now-restored, so correct again)
+                            // selected summaries actually say.
+                            refresh_pin_button(&pin_button, &message_list, &state);
+                            let title = glib::markup_escape_text(&format!("Couldn't update message flags: {message}"));
+                            toast_overlay.add_toast(adw::Toast::new(&title));
+                        }
+                        AccountEvent::MailboxExpunged { role } => {
+                            let label = match role {
+                                MailboxRole::Trash => "Trash emptied",
+                                MailboxRole::Junk => "Junk emptied",
+                                _ => "Folder emptied",
+                            };
+                            toast_overlay.add_toast(adw::Toast::new(label));
+                        }
+                        // The snooze button's Undo toast already confirmed it.
+                        AccountEvent::MessageSnoozed => {}
+                        // The session re-emits the folder from its cache after a
+                        // failed `SetFollowUp`, which undoes the optimistic flag.
+                        AccountEvent::FollowUpFailed { message, .. } => {
                             toast_overlay.add_toast(adw::Toast::new(&glib::markup_escape_text(&message)));
                         }
-                    }
-                    // The message was persisted to the local outbox (item 0.3).
-                    // The "Sending: …" toast was already shown when Send was
-                    // clicked; bind it to the outbox row so its Undo can
-                    // cancel it and `OutboxSent`/`OutboxFailed` retract it. A
-                    // scheduled send (item 1.14) will also use this to show a
-                    // "Scheduled for …" bar.
-                    AccountEvent::OutboxQueued { id, client_token, .. } => {
-                        if let Some(client_token) = client_token {
-                            bind_pending_send(&state, &account_id, client_token, id);
+                        // A flag change was stored: carry it to Outlook on
+                        // Microsoft 365 (item 1.16), whether an action or its
+                        // undo sent it.
+                        AccountEvent::FollowUpSet { message_ids, flag } => {
+                            mirror_follow_up_to_graph(&state, &account_id, message_ids, flag);
                         }
-                    }
-                    // Only a composer send gets "Message sent": read receipts
-                    // and invitation replies announce themselves when sent.
-                    AccountEvent::OutboxSent { id } => {
-                        if take_pending_send(&state, &account_id, id, None).is_some() {
-                            toast_overlay.add_toast(adw::Toast::new("Message sent"));
+                        AccountEvent::FlaggedMessages { messages } => {
+                            state.borrow_mut().flagged_mail.insert(account_id.clone(), messages);
+                            refresh_flagged_mail(&state);
+                            refresh_follow_up_banner(&state, &message_list, &reading_stack);
                         }
-                    }
-                    // Undo send (item 1.13) or schedule send's "Cancel send" /
-                    // "Edit" (item 1.14) withdrew the message: reopen it -
-                    // from the in-memory copy when this run started the send,
-                    // else from the outbox payload the event carries.
-                    AccountEvent::OutboxCancelled { id, message } => {
-                        if let Some(pending) = take_pending_send(&state, &account_id, id, None) {
-                            toast_overlay.add_toast(adw::Toast::new("Sending cancelled"));
-                            reopen_undone_send(&state, &worker, &reading_stack, &account_id, &pending.message);
-                        } else if let Some(prefill) = message.as_deref().and_then(crate::compose::build_outbox_prefill) {
-                            toast_overlay.add_toast(adw::Toast::new("Sending cancelled"));
-                            reopen_withdrawn_send(&state, &worker, &reading_stack, &account_id, prefill);
+                        AccountEvent::CategoriesChanged { updates } => {
+                            mirror_categories_to_graph(&state, &account_id, updates);
                         }
-                    }
-                    // Undo came too late - the message had already gone out
-                    // (its `OutboxSent` arrived first and said so).
-                    AccountEvent::OutboxCancelFailed { .. } => {
-                        toast_overlay.add_toast(adw::Toast::new("Too late to undo: the message was already sent"));
-                    }
-                    AccountEvent::OutboxFailed { id, client_token, message } => {
-                        take_pending_send(&state, &account_id, id, client_token);
-                        toast_overlay.add_toast(adw::Toast::new(&glib::markup_escape_text(&message)));
-                        // The toast above is enough while the window is focused;
-                        // a desktop notification is for when the user isn't
-                        // looking, so a failed send doesn't go unnoticed.
-                        if !window.is_active() && state.borrow().settings.get_bool(crate::settings::MAIL_NOTIFICATIONS_ENABLED) {
-                            crate::mail_notifications::show_send_failed_notification(&app, &account_id, &message);
+                        AccountEvent::ImportanceSet { message_ids, importance } => {
+                            mirror_importance_to_graph(&state, &account_id, message_ids, importance);
                         }
-                    }
-                    // The outbox changed (item 1.14): repaint the scheduled-
-                    // messages banner and dialog, and a scheduled draft's bar.
-                    AccountEvent::OutboxContents { items } => {
-                        state.borrow_mut().outbox.insert(account_id.clone(), items);
-                        refresh_outbox_ui(&state);
-                        let is_rendered_draft = state.borrow().rendered_draft.is_some();
-                        refresh_draft_banner(&state, &reading_stack, is_rendered_draft);
-                    }
-                    AccountEvent::DraftSaved { message_id } => {
-                        // Relay the confirmation to whichever composer is open;
-                        // it decides whether the id is its own.
-                        if let Some(tx) = state.borrow().draft_saved_tx.clone() {
-                            let _ = tx.try_send(message_id);
+                        AccountEvent::FocusedSet {
+                            message_ids,
+                            classification,
+                            sender,
+                        } => {
+                            mirror_focused_to_graph(&state, &account_id, message_ids, classification, sender);
                         }
-                    }
-                    AccountEvent::DraftSaveFailed { message_id, message } => {
-                        // Work Offline's autosave refusal (M-40): the composer
-                        // keeps its text and updates its status label.
-                        if let Some(tx) = state.borrow().draft_save_failed_tx.clone() {
-                            let _ = tx.try_send((message_id, message));
+                        AccountEvent::MailboxCreated { mailbox } => {
+                            // Open the new folder's parent, so it's visible once the
+                            // re-list that follows lands in `FoldersUpdated`.
+                            let delimiter = state
+                                .borrow()
+                                .accounts
+                                .get(&account_id)
+                                .and_then(|handle| handle.folders.first().map(|m| m.delimiter))
+                                .unwrap_or('/');
+                            if let Some(parent) = lookout_mail::mailbox_name::parent_mailbox_id(&account_id, &mailbox, delimiter) {
+                                // Both halves: the rebuild's capture overrides the
+                                // memory for a parent that's expandable-but-collapsed
+                                // now, so open its live row too; a parent that had no
+                                // subfolders yet only exists in the memory.
+                                if let Some(model) = folder_selection.model().and_downcast::<gtk::TreeListModel>() {
+                                    if let Some(row) = find_mailbox_index(&model, &parent).and_then(|index| model.item(index)).and_downcast::<gtk::TreeListRow>() {
+                                        row.set_expanded(true);
+                                    }
+                                }
+                                state.borrow_mut().expanded_folders.insert(parent);
+                            }
+                            let name = lookout_mail::mailbox_name::display_leaf(&account_id, &mailbox, delimiter);
+                            toast_overlay.add_toast(adw::Toast::new(&format!("Created \u{201c}{name}\u{201d}")));
                         }
-                    }
-                    // Every move path already showed its "… / Undo" toast
-                    // the moment it was clicked (item 1.13); a second
-                    // "Deleted"/"Moved" toast once the server confirms would
-                    // only queue up behind it and bury the Undo.
-                    AccountEvent::MessageMoved { .. } => {}
-                    AccountEvent::MoveFailed { mailbox, uids, role, message } => {
-                        // The move actually failed server-side, so put back
-                        // exactly the rows `optimistic_remove_messages` hid for
-                        // this attempt - the row must not stay gone for a move
-                        // that never happened.
-                        restore_optimistic_removals(&state, &message_list, &mailbox, &uids);
-                        let verb = match role {
-                            MailboxRole::Trash => "delete",
-                            MailboxRole::Archive => "archive",
-                            MailboxRole::Junk => "report as junk",
-                            _ => "move",
-                        };
-                        let title = glib::markup_escape_text(&format!("Couldn't {verb}: {message}"));
-                        toast_overlay.add_toast(adw::Toast::new(&title));
-                    }
-                    AccountEvent::StoreFlagsFailed { mailbox, uids, message } => {
-                        // The flag change actually failed server-side, so put
-                        // back exactly the summaries `optimistic_toggle_read`/
-                        // `optimistic_toggle_pinned` patched for this attempt -
-                        // each restore is a no-op if this failure wasn't from
-                        // that particular toggle to begin with.
-                        restore_optimistic_flag_changes(&state, &message_list, &mailbox, &uids);
-                        restore_optimistic_pinned_changes(&state, &message_list, &mailbox, &uids);
-                        refresh_mark_read_button(&mark_read_button, &message_list);
-                        // Reverts the click handler's optimistic icon flip back
-                        // to whatever the (now-restored, so correct again)
-                        // selected summaries actually say.
-                        refresh_pin_button(&pin_button, &message_list, &state);
-                        let title = glib::markup_escape_text(&format!("Couldn't update message flags: {message}"));
-                        toast_overlay.add_toast(adw::Toast::new(&title));
-                    }
-                    AccountEvent::MailboxExpunged { role } => {
-                        let label = match role {
-                            MailboxRole::Trash => "Trash emptied",
-                            MailboxRole::Junk => "Junk emptied",
-                            _ => "Folder emptied",
-                        };
-                        toast_overlay.add_toast(adw::Toast::new(label));
-                    }
-                    // The snooze button's Undo toast already confirmed it.
-                    AccountEvent::MessageSnoozed => {}
-                    // The session re-emits the folder from its cache after a
-                    // failed `SetFollowUp`, which undoes the optimistic flag.
-                    AccountEvent::FollowUpFailed { message, .. } => {
-                        toast_overlay.add_toast(adw::Toast::new(&glib::markup_escape_text(&message)));
-                    }
-                    // A flag change was stored: carry it to Outlook on
-                    // Microsoft 365 (item 1.16), whether an action or its
-                    // undo sent it.
-                    AccountEvent::FollowUpSet { message_ids, flag } => {
-                        mirror_follow_up_to_graph(&state, &account_id, message_ids, flag);
-                    }
-                    AccountEvent::FlaggedMessages { messages } => {
-                        state.borrow_mut().flagged_mail.insert(account_id.clone(), messages);
-                        refresh_flagged_mail(&state);
-                        refresh_follow_up_banner(&state, &message_list, &reading_stack);
-                    }
-                    AccountEvent::CategoriesChanged { updates } => {
-                        mirror_categories_to_graph(&state, &account_id, updates);
-                    }
-                    AccountEvent::ImportanceSet { message_ids, importance } => {
-                        mirror_importance_to_graph(&state, &account_id, message_ids, importance);
-                    }
-                    AccountEvent::FocusedSet {
-                        message_ids,
-                        classification,
-                        sender,
-                    } => {
-                        mirror_focused_to_graph(&state, &account_id, message_ids, classification, sender);
-                    }
-                    AccountEvent::MailboxCreated { mailbox } => {
-                        // Open the new folder's parent, so it's visible once the
-                        // re-list that follows lands in `FoldersUpdated`.
-                        let delimiter = state
-                            .borrow()
-                            .accounts
-                            .get(&account_id)
-                            .and_then(|handle| handle.folders.first().map(|m| m.delimiter))
-                            .unwrap_or('/');
-                        if let Some(parent) = lookout_mail::mailbox_name::parent_mailbox_id(&account_id, &mailbox, delimiter) {
-                            // Both halves: the rebuild's capture overrides the
-                            // memory for a parent that's expandable-but-collapsed
-                            // now, so open its live row too; a parent that had no
-                            // subfolders yet only exists in the memory.
-                            if let Some(model) = folder_selection.model().and_downcast::<gtk::TreeListModel>() {
-                                if let Some(row) = find_mailbox_index(&model, &parent).and_then(|index| model.item(index)).and_downcast::<gtk::TreeListRow>() {
-                                    row.set_expanded(true);
+                        AccountEvent::MailboxRenamed { from, to, delimiter, to_trash } => {
+                            rekey_renamed_folder(&state, &from, &to, delimiter);
+                            if to_trash {
+                                let name = lookout_mail::mailbox_name::display_leaf(&account_id, &from, delimiter);
+                                toast_overlay.add_toast(adw::Toast::new(&format!("Moved \u{201c}{name}\u{201d} to Trash")));
+                            }
+                            // The header names the open folder, which may be the
+                            // renamed one; the `FoldersUpdated` that follows
+                            // redraws the tree under the new names.
+                            refresh_list_header(&state, &list_header);
+                        }
+                        AccountEvent::MailboxDeleted { mailbox, delimiter } => {
+                            forget_deleted_folder(&state, &mailbox, delimiter);
+                            let name = lookout_mail::mailbox_name::display_leaf(&account_id, &mailbox, delimiter);
+                            toast_overlay.add_toast(adw::Toast::new(&format!("Deleted \u{201c}{name}\u{201d}")));
+                            refresh_list_header(&state, &list_header);
+                        }
+                        AccountEvent::SearchResults { mailbox, query, messages } => {
+                            // An answer to the live IMAP pass. `mailbox` matches a
+                            // `search_pending` entry (the session always answers, even
+                            // with an empty match set); a result whose folder is no
+                            // longer pending - or whose query isn't the one on screen,
+                            // for the same-folder re-search race where an old answer
+                            // lands after the folder is pending again - belongs to a
+                            // stale search and is dropped.
+                            let account_id = mailbox_account_id(&mailbox);
+                            let pending_key = account_id.as_ref().map(|id| (id.clone(), mailbox.clone()));
+                            let wanted = pending_key.as_ref().is_some_and(|key| {
+                                let mut st = state.borrow_mut();
+                                st.search_pending.remove(key)
+                            });
+                            if !wanted || state.borrow().search_query != query {
+                                return;
+                            }
+                            // Merge the answer into the accumulated results - a
+                            // search can also have surfaced this message in the cache
+                            // pass, so dedupe by `(mailbox, uid)`.
+                            let mut seen: HashSet<(MailboxId, Uid)> = state.borrow().search_results.iter().map(|m| (m.mailbox.clone(), m.uid)).collect();
+                            let mut st = state.borrow_mut();
+                            for m in messages {
+                                if seen.insert((m.mailbox.clone(), m.uid)) {
+                                    st.search_results.push(m);
                                 }
                             }
-                            state.borrow_mut().expanded_folders.insert(parent);
+                            drop(st);
+                            repopulate_search_results(&state, &message_list);
                         }
-                        let name = lookout_mail::mailbox_name::display_leaf(&account_id, &mailbox, delimiter);
-                        toast_overlay.add_toast(adw::Toast::new(&format!("Created \u{201c}{name}\u{201d}")));
-                    }
-                    AccountEvent::MailboxRenamed { from, to, delimiter, to_trash } => {
-                        rekey_renamed_folder(&state, &from, &to, delimiter);
-                        if to_trash {
-                            let name = lookout_mail::mailbox_name::display_leaf(&account_id, &from, delimiter);
-                            toast_overlay.add_toast(adw::Toast::new(&format!("Moved \u{201c}{name}\u{201d} to Trash")));
+                        AccountEvent::Error(message) => {
+                            let title = glib::markup_escape_text(&format!("{}: {message}", account_label(&state, &account_id)));
+                            toast_overlay.add_toast(adw::Toast::new(&title));
                         }
-                        // The header names the open folder, which may be the
-                        // renamed one; the `FoldersUpdated` that follows
-                        // redraws the tree under the new names.
-                        refresh_list_header(&state, &list_header);
                     }
-                    AccountEvent::MailboxDeleted { mailbox, delimiter } => {
-                        forget_deleted_folder(&state, &mailbox, delimiter);
-                        let name = lookout_mail::mailbox_name::display_leaf(&account_id, &mailbox, delimiter);
-                        toast_overlay.add_toast(adw::Toast::new(&format!("Deleted \u{201c}{name}\u{201d}")));
-                        refresh_list_header(&state, &list_header);
-                    }
-                    AccountEvent::SearchResults { mailbox, query, messages } => {
-                        // An answer to the live IMAP pass. `mailbox` matches a
-                        // `search_pending` entry (the session always answers, even
-                        // with an empty match set); a result whose folder is no
-                        // longer pending - or whose query isn't the one on screen,
-                        // for the same-folder re-search race where an old answer
-                        // lands after the folder is pending again - belongs to a
-                        // stale search and is dropped.
-                        let account_id = mailbox_account_id(&mailbox);
-                        let pending_key = account_id.as_ref().map(|id| (id.clone(), mailbox.clone()));
-                        let wanted = pending_key.as_ref().is_some_and(|key| {
-                            let mut st = state.borrow_mut();
-                            st.search_pending.remove(key)
-                        });
-                        if !wanted || state.borrow().search_query != query {
-                            continue;
-                        }
-                        // Merge the answer into the accumulated results - a
-                        // search can also have surfaced this message in the cache
-                        // pass, so dedupe by `(mailbox, uid)`.
-                        let mut seen: HashSet<(MailboxId, Uid)> = state.borrow().search_results.iter().map(|m| (m.mailbox.clone(), m.uid)).collect();
-                        let mut st = state.borrow_mut();
-                        for m in messages {
-                            if seen.insert((m.mailbox.clone(), m.uid)) {
-                                st.search_results.push(m);
-                            }
-                        }
-                        drop(st);
-                        repopulate_search_results(&state, &message_list);
-                    }
-                    AccountEvent::Error(message) => {
-                        let title = glib::markup_escape_text(&format!("{}: {message}", account_label(&state, &account_id)));
-                        toast_overlay.add_toast(adw::Toast::new(&title));
-                    }
-                }
+                });
             }
         }
     });
@@ -2545,7 +2569,7 @@ pub(crate) fn connect_google_tasks_account(
                 batch.push(next);
             }
             for event in collapse_google_tasks_events(batch) {
-                match event {
+                guard_event("Google Tasks", &email, || match event {
                     GoogleTasksEvent::ListsUpdated(lists) => {
                         {
                             let mut st = calendar_state.borrow_mut();
@@ -2582,7 +2606,7 @@ pub(crate) fn connect_google_tasks_account(
                         }
                         toast_overlay.add_toast(adw::Toast::new(&glib::markup_escape_text(&message)));
                     }
-                }
+                });
             }
         }
     });
@@ -2631,7 +2655,7 @@ pub(crate) fn connect_graph_todo_account(
                 batch.push(next);
             }
             for event in collapse_graph_todo_events(batch) {
-                match event {
+                guard_event("Microsoft To Do", &account_id, || match event {
                     lookout_graph::TodoEvent::ListsUpdated(lists) => {
                         let infos: Vec<CalendarInfo> = lists
                             .iter()
@@ -2668,7 +2692,7 @@ pub(crate) fn connect_graph_todo_account(
                         }
                         toast_overlay.add_toast(adw::Toast::new(&glib::markup_escape_text(&message)));
                     }
-                }
+                });
             }
         }
     });
@@ -2900,171 +2924,173 @@ pub(crate) fn connect_calendar_account(
                 batch.push(next);
             }
             for event in collapse_calendar_events(batch) {
-                match event {
-                    CalendarSessionEvent::SchedulingUpdated(info) => {
-                        if let Some(handle) = calendar_state.borrow_mut().accounts.get_mut(&account_id) {
-                            handle.scheduling = info;
-                        }
-                    }
-                    CalendarSessionEvent::ConnectionStateChanged(state) => {
-                        if let Some(handle) = calendar_state.borrow_mut().accounts.get_mut(&account_id) {
-                            handle.connection_state = state.clone();
-                        }
-                        if let CalConnectionState::Error { message, retryable } = &state {
-                            // Retryable failures are warnings (the session
-                            // reconnects itself with backoff); the account's
-                            // sidebar status text still shows the message, but no
-                            // toast spams on every attempt. Only non-retryable
-                            // (fatal) errors surface.
-                            if !retryable {
-                                let title = glib::markup_escape_text(&format!("{}: {message}", calendar_account_label(&calendar_state, &account_id)));
-                                toast_overlay.add_toast(adw::Toast::new(&title));
+                guard_event("calendar", &account_id, || {
+                    match event {
+                        CalendarSessionEvent::SchedulingUpdated(info) => {
+                            if let Some(handle) = calendar_state.borrow_mut().accounts.get_mut(&account_id) {
+                                handle.scheduling = info;
                             }
                         }
-                        refresh_calendar_checklist(&calendar_state, &calendar_list_box, &calendar_main);
-                    }
-                    CalendarSessionEvent::CalendarsUpdated(calendars) => {
-                        if let Some(handle) = calendar_state.borrow_mut().accounts.get_mut(&account_id) {
-                            handle.calendars = calendars.clone();
+                        CalendarSessionEvent::ConnectionStateChanged(state) => {
+                            if let Some(handle) = calendar_state.borrow_mut().accounts.get_mut(&account_id) {
+                                handle.connection_state = state.clone();
+                            }
+                            if let CalConnectionState::Error { message, retryable } = &state {
+                                // Retryable failures are warnings (the session
+                                // reconnects itself with backoff); the account's
+                                // sidebar status text still shows the message, but no
+                                // toast spams on every attempt. Only non-retryable
+                                // (fatal) errors surface.
+                                if !retryable {
+                                    let title = glib::markup_escape_text(&format!("{}: {message}", calendar_account_label(&calendar_state, &account_id)));
+                                    toast_overlay.add_toast(adw::Toast::new(&title));
+                                }
+                            }
+                            refresh_calendar_checklist(&calendar_state, &calendar_list_box, &calendar_main);
                         }
-                        refresh_calendar_checklist(&calendar_state, &calendar_list_box, &calendar_main);
-                        let search_refresh = calendar_state.borrow().calendar_search_refresh.clone();
-                        if let Some(refresh) = search_refresh {
-                            refresh();
-                        }
-                        if let Some(handle) = calendar_state.borrow().accounts.get(&account_id) {
-                            if !handle.calendars.is_empty() {
-                                let _ = handle.cmd_tx.send_blocking(CalendarCommand::SyncMonth(calendar_state.borrow().displayed_month));
+                        CalendarSessionEvent::CalendarsUpdated(calendars) => {
+                            if let Some(handle) = calendar_state.borrow_mut().accounts.get_mut(&account_id) {
+                                handle.calendars = calendars.clone();
+                            }
+                            refresh_calendar_checklist(&calendar_state, &calendar_list_box, &calendar_main);
+                            let search_refresh = calendar_state.borrow().calendar_search_refresh.clone();
+                            if let Some(refresh) = search_refresh {
+                                refresh();
+                            }
+                            if let Some(handle) = calendar_state.borrow().accounts.get(&account_id) {
+                                if !handle.calendars.is_empty() {
+                                    let _ = handle.cmd_tx.send_blocking(CalendarCommand::SyncMonth(calendar_state.borrow().displayed_month));
+                                }
                             }
                         }
-                    }
-                    CalendarSessionEvent::OccurrencesUpdated { month, occurrences } => {
-                        // An event the context menu just created (item 3.12,
-                        // Duplicate / Copy) is opened once the server's own
-                        // copy has synced - so the editor writes to the real
-                        // href rather than re-creating the copy on save.
-                        let open_after = {
-                            let st = calendar_state.borrow();
-                            st.pending_open_editor
-                                .as_ref()
-                                .and_then(|(cal_id, uid)| occurrences.iter().find(|o| o.calendar_id == *cal_id && o.uid == *uid).cloned())
-                        };
-                        if open_after.is_some() {
-                            calendar_state.borrow_mut().pending_open_editor = None;
-                        }
-                        // Feed the reminder engine before `occurrences` moves into
-                        // the handle below - the engine keeps its own copy of
-                        // every month it's been shown, since `last_occurrences`
-                        // only holds whatever month synced last.
-                        reminders_engine.borrow_mut().ingest(&account_id, &occurrences);
-                        // A `FetchMonth` for the search backfill (or the
-                        // dashboard horizon) must not replace the month the
-                        // calendar is actually showing. Only the displayed
-                        // month updates `last_occurrences`; every month still
-                        // lands in `occurrences_by_month` and, for Graph, in
-                        // the search cache.
-                        let displayed_month = calendar_state.borrow().displayed_month;
-                        if let Some(handle) = calendar_state.borrow_mut().accounts.get_mut(&account_id) {
+                        CalendarSessionEvent::OccurrencesUpdated { month, occurrences } => {
+                            // An event the context menu just created (item 3.12,
+                            // Duplicate / Copy) is opened once the server's own
+                            // copy has synced - so the editor writes to the real
+                            // href rather than re-creating the copy on save.
+                            let open_after = {
+                                let st = calendar_state.borrow();
+                                st.pending_open_editor
+                                    .as_ref()
+                                    .and_then(|(cal_id, uid)| occurrences.iter().find(|o| o.calendar_id == *cal_id && o.uid == *uid).cloned())
+                            };
+                            if open_after.is_some() {
+                                calendar_state.borrow_mut().pending_open_editor = None;
+                            }
+                            // Feed the reminder engine before `occurrences` moves into
+                            // the handle below - the engine keeps its own copy of
+                            // every month it's been shown, since `last_occurrences`
+                            // only holds whatever month synced last.
+                            reminders_engine.borrow_mut().ingest(&account_id, &occurrences);
+                            // A `FetchMonth` for the search backfill (or the
+                            // dashboard horizon) must not replace the month the
+                            // calendar is actually showing. Only the displayed
+                            // month updates `last_occurrences`; every month still
+                            // lands in `occurrences_by_month` and, for Graph, in
+                            // the search cache.
+                            let displayed_month = calendar_state.borrow().displayed_month;
+                            if let Some(handle) = calendar_state.borrow_mut().accounts.get_mut(&account_id) {
+                                if month == displayed_month {
+                                    handle.last_occurrences = occurrences.clone();
+                                    handle.last_synced_month = Some(month);
+                                }
+                                insert_dashboard_occurrences(&mut handle.occurrences_by_month, month, occurrences.clone());
+                            }
+                            if graph_account {
+                                let slot = calendar_cache_slot(&calendar_state, &account_id);
+                                spawn_calendar_cache_store(&cache_worker, slot, account_id.clone(), month, occurrences.clone());
+                            }
+                            let search_refresh = calendar_state.borrow().calendar_search_refresh.clone();
+                            if let Some(refresh) = search_refresh {
+                                refresh();
+                            }
+                            // A backfill fetch for a month that isn't on screen
+                            // must not repaint the visible grid (the displayed
+                            // month's own occurrences are unchanged).
                             if month == displayed_month {
-                                handle.last_occurrences = occurrences.clone();
-                                handle.last_synced_month = Some(month);
+                                refresh_displayed_calendar_view(&calendar_state, &calendar_main);
+                                refresh_mail_overview_day_list(&calendar_state, mail_overview_day.get(), &mail_overview_day_list);
                             }
-                            insert_dashboard_occurrences(&mut handle.occurrences_by_month, month, occurrences.clone());
+                            // The dashboard's upcoming-events section follows the
+                            // synced occurrences. A backfill month outside its
+                            // current-to-+3 horizon can't change it.
+                            if dashboard_month_window().contains(&month) {
+                                refresh_dashboard_hook(&calendar_state);
+                            }
+                            // The sidebar mini-calendar's bold event-day numerals track
+                            // the currently-displayed month - refresh them when a fetch
+                            // for that month lands (navigating to an uncached month
+                            // marks its days bold the moment the sync completes).
+                            if calendar_view::mini_month(&mini_calendar) == month {
+                                let event_days = calendar_event_days(&calendar_state, month);
+                                calendar_view::set_mini_event_days(&mini_calendar, &event_days);
+                            }
+                            // Now that the new event is in the model, open its
+                            // editor (item 3.12) through the window's late-bound
+                            // hook.
+                            if let Some(occ) = open_after {
+                                let callback = calendar_state.borrow().open_event_editor.clone();
+                                if let Some(callback) = callback {
+                                    callback(occ);
+                                }
+                            }
+                            // E2.3: a month that overlaps the mirror window may
+                            // have changed the cached occurrences the file is
+                            // built from. The debounce lets a whole sync burst
+                            // settle into one rewrite (and gives Graph's
+                            // app-side cache store time to land).
+                            if crate::eds_mirror::month_overlaps_window(month, chrono::Utc::now()) {
+                                crate::eds_mirror::request_sync(&calendar_state, &cache_worker, Some(crate::eds_mirror::SYNC_DEBOUNCE));
+                            }
                         }
-                        if graph_account {
-                            let slot = calendar_cache_slot(&calendar_state, &account_id);
-                            spawn_calendar_cache_store(&cache_worker, slot, account_id.clone(), month, occurrences.clone());
+                        CalendarSessionEvent::Error(message) => {
+                            let title = glib::markup_escape_text(&format!("{}: {message}", calendar_account_label(&calendar_state, &account_id)));
+                            toast_overlay.add_toast(adw::Toast::new(&title));
                         }
-                        let search_refresh = calendar_state.borrow().calendar_search_refresh.clone();
-                        if let Some(refresh) = search_refresh {
-                            refresh();
-                        }
-                        // A backfill fetch for a month that isn't on screen
-                        // must not repaint the visible grid (the displayed
-                        // month's own occurrences are unchanged).
-                        if month == displayed_month {
+                        CalendarSessionEvent::EventSaveFailed { uid, recurrence_id, message } => {
+                            // The save actually failed server-side, so drop whatever
+                            // optimistic drag-move was pending for this occurrence (a
+                            // no-op if this failure didn't come from a drag) and
+                            // repaint - the chip must snap back to its real,
+                            // unmoved position rather than staying stuck showing the
+                            // unsaved drop location.
+                            calendar_state.borrow_mut().pending_calendar_moves.remove(&(uid, recurrence_id));
                             refresh_displayed_calendar_view(&calendar_state, &calendar_main);
-                            refresh_mail_overview_day_list(&calendar_state, mail_overview_day.get(), &mail_overview_day_list);
+                            let title = glib::markup_escape_text(&format!("{}: {message}", calendar_account_label(&calendar_state, &account_id)));
+                            toast_overlay.add_toast(adw::Toast::new(&title));
                         }
-                        // The dashboard's upcoming-events section follows the
-                        // synced occurrences. A backfill month outside its
-                        // current-to-+3 horizon can't change it.
-                        if dashboard_month_window().contains(&month) {
-                            refresh_dashboard_hook(&calendar_state);
+                        CalendarSessionEvent::TasksUpdated(tasks) => {
+                            if let Some(handle) = calendar_state.borrow_mut().accounts.get_mut(&account_id) {
+                                handle.last_tasks = tasks;
+                            }
+                            refresh_tasks_view(&calendar_state, &tasks_view);
                         }
-                        // The sidebar mini-calendar's bold event-day numerals track
-                        // the currently-displayed month - refresh them when a fetch
-                        // for that month lands (navigating to an uncached month
-                        // marks its days bold the moment the sync completes).
-                        if calendar_view::mini_month(&mini_calendar) == month {
-                            let event_days = calendar_event_days(&calendar_state, month);
-                            calendar_view::set_mini_event_days(&mini_calendar, &event_days);
-                        }
-                        // Now that the new event is in the model, open its
-                        // editor (item 3.12) through the window's late-bound
-                        // hook.
-                        if let Some(occ) = open_after {
-                            let callback = calendar_state.borrow().open_event_editor.clone();
-                            if let Some(callback) = callback {
-                                callback(occ);
+                        CalendarSessionEvent::FreeBusyUpdated { request_id, availabilities } => {
+                            let pending = calendar_state.borrow_mut().scheduling_pending.remove(&request_id);
+                            if let Some((handle, generation)) = pending {
+                                handle.deliver(generation, availabilities);
                             }
                         }
-                        // E2.3: a month that overlaps the mirror window may
-                        // have changed the cached occurrences the file is
-                        // built from. The debounce lets a whole sync burst
-                        // settle into one rewrite (and gives Graph's
-                        // app-side cache store time to land).
-                        if crate::eds_mirror::month_overlaps_window(month, chrono::Utc::now()) {
-                            crate::eds_mirror::request_sync(&calendar_state, &cache_worker, Some(crate::eds_mirror::SYNC_DEBOUNCE));
+                        CalendarSessionEvent::FreeBusyFailed { request_id, message } => {
+                            let pending = calendar_state.borrow_mut().scheduling_pending.remove(&request_id);
+                            if let Some((handle, generation)) = pending {
+                                handle.fail(generation, message);
+                            }
+                        }
+                        CalendarSessionEvent::EventAttachmentFetched { request_id, name, data } => {
+                            let request = calendar_state.borrow_mut().attachment_requests.remove(&request_id);
+                            if let Some(request) = request {
+                                (request.on_success)(name, data);
+                            }
+                        }
+                        CalendarSessionEvent::EventAttachmentFetchFailed { request_id, message } => {
+                            let request = calendar_state.borrow_mut().attachment_requests.remove(&request_id);
+                            if let Some(request) = request {
+                                (request.on_error)(message);
+                            }
                         }
                     }
-                    CalendarSessionEvent::Error(message) => {
-                        let title = glib::markup_escape_text(&format!("{}: {message}", calendar_account_label(&calendar_state, &account_id)));
-                        toast_overlay.add_toast(adw::Toast::new(&title));
-                    }
-                    CalendarSessionEvent::EventSaveFailed { uid, recurrence_id, message } => {
-                        // The save actually failed server-side, so drop whatever
-                        // optimistic drag-move was pending for this occurrence (a
-                        // no-op if this failure didn't come from a drag) and
-                        // repaint - the chip must snap back to its real,
-                        // unmoved position rather than staying stuck showing the
-                        // unsaved drop location.
-                        calendar_state.borrow_mut().pending_calendar_moves.remove(&(uid, recurrence_id));
-                        refresh_displayed_calendar_view(&calendar_state, &calendar_main);
-                        let title = glib::markup_escape_text(&format!("{}: {message}", calendar_account_label(&calendar_state, &account_id)));
-                        toast_overlay.add_toast(adw::Toast::new(&title));
-                    }
-                    CalendarSessionEvent::TasksUpdated(tasks) => {
-                        if let Some(handle) = calendar_state.borrow_mut().accounts.get_mut(&account_id) {
-                            handle.last_tasks = tasks;
-                        }
-                        refresh_tasks_view(&calendar_state, &tasks_view);
-                    }
-                    CalendarSessionEvent::FreeBusyUpdated { request_id, availabilities } => {
-                        let pending = calendar_state.borrow_mut().scheduling_pending.remove(&request_id);
-                        if let Some((handle, generation)) = pending {
-                            handle.deliver(generation, availabilities);
-                        }
-                    }
-                    CalendarSessionEvent::FreeBusyFailed { request_id, message } => {
-                        let pending = calendar_state.borrow_mut().scheduling_pending.remove(&request_id);
-                        if let Some((handle, generation)) = pending {
-                            handle.fail(generation, message);
-                        }
-                    }
-                    CalendarSessionEvent::EventAttachmentFetched { request_id, name, data } => {
-                        let request = calendar_state.borrow_mut().attachment_requests.remove(&request_id);
-                        if let Some(request) = request {
-                            (request.on_success)(name, data);
-                        }
-                    }
-                    CalendarSessionEvent::EventAttachmentFetchFailed { request_id, message } => {
-                        let request = calendar_state.borrow_mut().attachment_requests.remove(&request_id);
-                        if let Some(request) = request {
-                            (request.on_error)(message);
-                        }
-                    }
-                }
+                });
             }
         }
     });
@@ -3134,39 +3160,41 @@ pub(crate) fn spawn_webcal_session(
                 batch.push(next);
             }
             for event in collapse_subscription_events(batch) {
-                let SubscriptionSessionEvent::SubscriptionsUpdated { month, feeds } = event;
-                let mut error_toasts: Vec<String> = Vec::new();
-                {
-                    let mut st = calendar_state.borrow_mut();
-                    for feed in feeds {
-                        let Some(handle) = st.webcal_handles.get_mut(&feed.subscription_id) else { continue };
-                        handle.last_occurrences = feed.occurrences;
-                        handle.last_synced_month = Some(month);
-                        insert_dashboard_occurrences(&mut handle.occurrences_by_month, month, handle.last_occurrences.clone());
-                        // Toast on the *transition* into an error (or the first
-                        // error for a fresh handle), not on every 5-minute poll.
-                        if handle.error.is_none() && feed.error.is_some() {
-                            error_toasts.push(handle.display_name.clone());
+                guard_event("calendar subscriptions", &"webcal", || {
+                    let SubscriptionSessionEvent::SubscriptionsUpdated { month, feeds } = event;
+                    let mut error_toasts: Vec<String> = Vec::new();
+                    {
+                        let mut st = calendar_state.borrow_mut();
+                        for feed in feeds {
+                            let Some(handle) = st.webcal_handles.get_mut(&feed.subscription_id) else { continue };
+                            handle.last_occurrences = feed.occurrences;
+                            handle.last_synced_month = Some(month);
+                            insert_dashboard_occurrences(&mut handle.occurrences_by_month, month, handle.last_occurrences.clone());
+                            // Toast on the *transition* into an error (or the first
+                            // error for a fresh handle), not on every 5-minute poll.
+                            if handle.error.is_none() && feed.error.is_some() {
+                                error_toasts.push(handle.display_name.clone());
+                            }
+                            handle.error = feed.error;
                         }
-                        handle.error = feed.error;
                     }
-                }
-                for name in error_toasts {
-                    let title = glib::markup_escape_text(&format!("Calendar feed \"{name}\" could not be fetched"));
-                    toast_overlay.add_toast(adw::Toast::new(&title));
-                }
-                refresh_calendar_checklist(&calendar_state, &calendar_list_box, &calendar_main);
-                refresh_displayed_calendar_view(&calendar_state, &calendar_main);
-                refresh_mail_overview_day_list(&calendar_state, mail_overview_day.get(), &mail_overview_day_list);
-                // The dashboard's upcoming-events section follows webcal feeds too.
-                refresh_dashboard_hook(&calendar_state);
-                if calendar_view::mini_month(&mini_calendar) == month {
-                    let event_days = calendar_event_days(&calendar_state, month);
-                    calendar_view::set_mini_event_days(&mini_calendar, &event_days);
-                }
-                if crate::eds_mirror::month_overlaps_window(month, chrono::Utc::now()) {
-                    crate::eds_mirror::request_sync(&calendar_state, &mirror_worker, Some(crate::eds_mirror::SYNC_DEBOUNCE));
-                }
+                    for name in error_toasts {
+                        let title = glib::markup_escape_text(&format!("Calendar feed \"{name}\" could not be fetched"));
+                        toast_overlay.add_toast(adw::Toast::new(&title));
+                    }
+                    refresh_calendar_checklist(&calendar_state, &calendar_list_box, &calendar_main);
+                    refresh_displayed_calendar_view(&calendar_state, &calendar_main);
+                    refresh_mail_overview_day_list(&calendar_state, mail_overview_day.get(), &mail_overview_day_list);
+                    // The dashboard's upcoming-events section follows webcal feeds too.
+                    refresh_dashboard_hook(&calendar_state);
+                    if calendar_view::mini_month(&mini_calendar) == month {
+                        let event_days = calendar_event_days(&calendar_state, month);
+                        calendar_view::set_mini_event_days(&mini_calendar, &event_days);
+                    }
+                    if crate::eds_mirror::month_overlaps_window(month, chrono::Utc::now()) {
+                        crate::eds_mirror::request_sync(&calendar_state, &mirror_worker, Some(crate::eds_mirror::SYNC_DEBOUNCE));
+                    }
+                });
             }
         }
     });

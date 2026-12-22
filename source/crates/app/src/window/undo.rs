@@ -468,7 +468,11 @@ pub(crate) fn refresh_outbox_ui(state: &Rc<RefCell<UiState>>) {
         fill_outbox_page(state, &page);
     }
     if count_changed {
-        if let Some(refresh) = state.borrow().folder_tree_refresh.clone() {
+        // Clone the hook out before calling it: under edition 2021 a borrow in
+        // an `if let` scrutinee lives for the whole body, and the hook
+        // (`rebuild_folder_tree`) borrows `state` mutably.
+        let refresh = state.borrow().folder_tree_refresh.clone();
+        if let Some(refresh) = refresh {
             refresh();
         }
     }
