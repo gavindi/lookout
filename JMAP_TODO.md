@@ -11,8 +11,9 @@ Mail, folders, search, drafts and sending would all go over JMAP; calendars, con
 stay on their existing DAV/Graph backends. The rest of the app sees the same
 `AccountCommand` / `AccountEvent` contract it sees today.
 
-**Status:** assessment only for JMAP. Nothing JMAP-specific is implemented. The transport-neutral
-work this plan depends on is no longer hypothetical: Graph mail is implemented and opt-in, and most
+**Status:** design decisions confirmed 2026-12-26; implementation not started. Nothing
+JMAP-specific is implemented, and J0 (the spike) is the next step. The transport-neutral work
+this plan depends on is no longer hypothetical: Graph mail is implemented and opt-in, and most
 of Lookout's mail features now sit above the protocol seam. JMAP is therefore a **protocol adapter**
 added to an existing multi-protocol client, not a new connectivity stack.
 
@@ -25,6 +26,15 @@ Microsoft 365 opt-in, and DAV stays the calendar/contact/task path. A JMAP accou
 only after someone adds one by hand, and it would then participate in the same folder pane, unified
 inbox, search, notifications, outbox and reading/composer UI as any other account.
 
+**Revision 2026-12-26 — decisions confirmed:**
+
+- All the proposed decisions are agreed and are now recorded under "Decisions (confirmed
+  2026-12-26)". They no longer block J1.
+- The one decision that offered alternatives is settled on its recommendation: the Graph identity
+  tables are renamed and migrated to `remote_uids` / `remote_uid_space`, and the account-wide
+  states go in a new `remote_states` table. The separate `jmap_*` tables are not used.
+- Scope, task order and estimates are unchanged.
+
 **Revision 2026-10-28 — "an addition, not a substitute", after Lookout's transport layer
 matured:**
 
@@ -34,8 +44,8 @@ work, drops work that is now shared, and records the additive positioning.
 - **Additive by design.** JMAP is a third mail transport, selected per account. IMAP/SMTP remains
   the default for manual and GOA accounts; Graph remains the Microsoft 365-specific opt-in; JMAP
   would be offered only when the user chooses it for a JMAP-speaking server. No account is
-  converted or switched automatically, no cache is migrated, and no existing connection path is
-  removed.
+  converted or switched automatically, no cache moves between transports, and no existing
+  connection path is removed. (J2 does rename two cache tables in place; cached mail is kept.)
 - **Much of the plan is already built.** Graph mail (`MAIL_GRAPH_OVERVIEW.md` items 5.7.2–5.7.10)
   supplied the second implementation of the protocol seam, a standalone session actor, the
   remote-id/synthetic-Uid model, the shared cache, per-account transport selection, and the
@@ -93,7 +103,7 @@ Lookout connectivity
 ├── lookout-mail   IMAP/SMTP        default mail transport
 ├── lookout-graph  Microsoft Graph  Microsoft 365 mail opt-in + native PIM
 ├── lookout-dav    CalDAV/CardDAV   calendars, contacts, tasks
-└── lookout-jmap   JMAP             proposed additional mail transport
+└── lookout-jmap   JMAP             planned additional mail transport
 ```
 
 | Existing path or layer | What it covers | Effect of adding JMAP |
@@ -150,7 +160,7 @@ and the fourth is largely retired by the Graph implementation:
 | **R1 No push** | JMAP pushes changes over EventSource (`eventSourceUrl`) and WebSocket (RFC 8887). A desktop app can use either, so new mail arrives about as fast as with IDLE. |
 | **R2 Weak search** | `Email/query` filters (`text`, `from`, `to`, `subject`, `before`, `after`, `hasKeyword`, `inMailbox`, `minSize`, `maxSize`) map closely onto `search_query.rs`'s `SearchQuery`. |
 | **R3 MIME fidelity** | Every Email has a `blobId` that downloads its exact RFC 5322 bytes, so `body::parse_body` and `preview_from_raw` work unchanged. iMIP invites, TNEF, `Authentication-Results` and read receipts keep working. |
-| **R4 Identity churn** | **Largely retired.** 5.7.3 landed exactly this model: `MailboxId = "{account}:{remote id}"`, an account-unique synthetic `Uid` map, and one stable `UidValidity` per account. JMAP reuses it (J2); the work is generalizing or mirroring the cache tables, not redesigning `Uid`/`UidValidity` call sites. |
+| **R4 Identity churn** | **Largely retired.** 5.7.3 landed exactly this model: `MailboxId = "{account}:{remote id}"`, an account-unique synthetic `Uid` map, and one stable `UidValidity` per account. JMAP reuses it (J2); the work is generalizing the cache tables, not redesigning `Uid`/`UidValidity` call sites. |
 
 A JMAP account would not inherit the transport-specific compromises Graph had to make in 5.7.7.
 This is about per-protocol feature parity, not about replacing Graph:
@@ -183,7 +193,7 @@ version; the subsections below give the details.
 | Protocol seam | `AccountCommand` / `AccountEvent`; Graph is a second implementation | None; implement the same contract |
 | Session actor | `run_graph_mail_session` (about 2,400 lines) with cache replay, sync, fetch, writes, outbox, search | Adapt the shell; replace Graph calls with JMAP calls |
 | Per-account cache | `lookout_mail::Cache`, shared by IMAP and Graph | None; add JMAP-specific state tables |
-| Remote identity | `graph_uids` / `graph_uid_space`, stable `UidValidity`, `MailboxId` prefix helpers | Generalize or mirror for JMAP |
+| Remote identity | `graph_uids` / `graph_uid_space`, stable `UidValidity`, `MailboxId` prefix helpers | Generalize to `remote_uids` / `remote_uid_space` |
 | App wiring | `OtherAccount`, keyring, `connect_other_account`, per-account `uses_graph_mail` | Add a protocol field and a JMAP branch |
 | Outbox | `outbox` table, undo/schedule/offline, Graph drain | Add an `EmailSubmission` drain |
 | MIME | `parse_body`, `preview_from_raw`, draft builders | None; JMAP's blob is RFC 5322 |
@@ -376,7 +386,7 @@ OAuth for JMAP; its app passwords don't work. Start with Basic + Bearer; OAuth c
 redirects, and allow an explicit session URL for servers that don't publish the well-known
 endpoint.
 
-## Proposed decisions (to confirm before J1)
+## Decisions (confirmed 2026-12-26)
 
 - **JMAP is an additional transport, selected per account.** It does not replace IMAP/SMTP or
   Graph, does not change either default, does not migrate an existing account, and does not
@@ -402,20 +412,18 @@ endpoint.
   carrying copies. Leave `connect_and_run` (`session.rs:1572`) alone. If duplication later
   proves painful, extract a `lookout_mail::remote_session` shell as a separate refactor with the
   Graph fake-server test as the regression net — not as a prerequisite for JMAP.
-- **Identity and state tables.** Promote the Graph model to transport-neutral names, or mirror it
-  as a fallback:
-  - **Recommendation:** rename/migrate `graph_uids` → `remote_uids` and `graph_uid_space` →
+- **Identity and state tables.** Promote the Graph model to transport-neutral names:
+  - **Uid map.** Rename/migrate `graph_uids` → `remote_uids` and `graph_uid_space` →
     `remote_uid_space`, backfilling the existing rows in one append-only migration, and keep the
     current Graph methods as thin wrappers while the Graph actor is still on them. A JMAP
     account's cache is used by one transport at a time, but the abstraction is now justified by
-    two non-IMAP transports.
-  - **If migration risk is unwanted:** add `jmap_uids` / `jmap_uid_space` with exactly the same
-    shape. Do not invent an `AUTOINCREMENT` primary key; the Graph table's
-    `(remote_id PRIMARY KEY, uid UNIQUE)` plus a `next_uid` counter is the proven shape and
-    detects `u32` exhaustion.
+    two non-IMAP transports. Separate `jmap_uids` / `jmap_uid_space` tables were considered and
+    not chosen.
+  - **Keep the proven shape.** Do not invent an `AUTOINCREMENT` primary key; the Graph table's
+    `(remote_id PRIMARY KEY, uid UNIQUE)` plus a `next_uid` counter detects `u32` exhaustion.
   - **State strings are different.** `Email/changes` is account-wide, so do not reuse
     `graph_folder_cursors`. Add a small `remote_states(kind TEXT PRIMARY KEY, state TEXT,
-    updated_at)` (or `jmap_states`) for the `Email` and `Mailbox` states across the account.
+    updated_at)` for the `Email` and `Mailbox` states across the account.
     Reuse the cursor *discipline*: persist after the cache write, never before; clear on
     `cannotCalculateChanges` / `tooManyChanges`; resnapshot under the same Uids.
 - **`UidValidity` rule (changed from the first draft).** One random nonzero value per account,
@@ -469,9 +477,10 @@ endpoint.
    README, the account form and release notes, and keep JMAP out of the Microsoft 365 path.
 3. **The identity model (Graph R4) — largely retired.** The Graph transport already maps remote
    ids onto `Uid`/`UidValidity` and proves it through a fake-server test. The remaining risk is
-   the *generalization* (renaming or mirroring the cache tables) and the multi-mailbox case
-   below, not the identity type itself. `MailboxId` helpers must strip the account prefix and
-   never split on `:` — `other:` and `shared:` account ids contain a colon (Graph R8).
+   the *generalization* (renaming the cache tables, which migrates existing Graph accounts'
+   caches) and the multi-mailbox case below, not the identity type itself. `MailboxId` helpers
+   must strip the account prefix and never split on `:` — `other:` and `shared:` account ids
+   contain a colon (Graph R8).
 4. **Duplication vs a shared shell.** `connect_and_run` is no longer the critical path, but
    copying the Graph actor creates two shells that can drift. Mitigations: export the few shared
    helpers now (J3), keep the Graph fake-server test green, and give JMAP its own equivalent.
@@ -534,7 +543,7 @@ original greenfield plan.
 |---|---|---|---|
 | J0 | **Spike.** Session discovery, `Mailbox/get`, `Email/query` + `Email/get`, blob download and an EventSource handshake in `lookout-jmap`, tried against Stalwart (in a container) and a Fastmail token. Confirm a downloaded message parses the same through `parse_body`, and confirm the account-wide `Email/changes` model against a move and a multi-mailbox message. | S | Graph's offline/live spike pattern; shared cache and parser |
 | J1 | **`lookout-jmap` transport.** Session discovery and capabilities, batched method calls with back-references, `Mailbox` / `Email` / `Identity` / `EmailSubmission` / `VacationResponse` types, blob upload/download, EventSource (WebSocket optional) with a polling fallback, error/limit handling, wiremock tests and fixtures. The mappers must handle JMAP's array-valued `messageId` / `inReplyTo` / `references` and its map-valued `mailboxIds` / `keywords`, which differ from Graph's scalar shapes. | M | Graph HTTP/retry/error patterns; no JMAP wire code yet |
-| J2 | **Identity and state plumbing.** Generalize or mirror the Graph Uid map (`remote_uids` / `remote_uid_space`, or `jmap_*`), add account-wide `Email`/`Mailbox` state persistence, JMAP `MailboxId`/part-number helpers, and `Cache::mailboxes_for_uid` if needed. Write up in SCAFFOLD.md §3/§4. | S–M | `graph_uids`/`graph_uid_space`, `MailboxId` helpers, cache; account-wide states are new |
+| J2 | **Identity and state plumbing.** Rename/migrate the Graph Uid map to `remote_uids` / `remote_uid_space`, add account-wide `Email`/`Mailbox` state persistence (`remote_states`), JMAP `MailboxId`/part-number helpers, and `Cache::mailboxes_for_uid` if needed. Write up in SCAFFOLD.md §3/§4. | S–M | `graph_uids`/`graph_uid_space`, `MailboxId` helpers, cache; account-wide states are new |
 | J3 | **Shared helpers.** Export `cache_op`, `outbox_retry_delay` and `MAX_OUTBOX_ATTEMPTS` from `lookout-mail`; switch `lookout-graph` to them. No IMAP changes. Optional later: extract the transport-neutral session shell, with the Graph fake-server test as the net. | S | Copies already exist in IMAP and Graph; this is an export/switch |
 | J4 | **`run_jmap_account_session`.** Folder and account-level envelope sync, EventSource/poll loop, body/attachment/raw fetch, keywords and Pin, junk, follow-up and tags, move/copy/revert, folder create/rename/move/delete, snooze, drafts, search. Use the Graph actor as the template. | L | Working Graph session shell; JMAP operations are the new part |
 | J5 | **Sending.** `Identity/get` and identity selection, draft import, `EmailSubmission/set` with `onSuccessUpdateEmail`, Sent filing, and the local outbox drain (undo send, scheduled send, offline queue). Build the submission `Envelope` from the outbox recipients, with Bcc in `rcptTo` rather than a header (unlike Graph's `with_bcc_header` workaround). `FUTURERELEASE` optional. | M | Local outbox, MIME builders and Graph drain pattern; submission is new |
@@ -560,7 +569,9 @@ changes.
 ### Additive behaviour
 
 - [ ] Adding a JMAP account leaves every existing IMAP, Graph and DAV account untouched: same
-      transport, same settings, same cache, no migration and no default change.
+      transport, same settings, same cached mail and no default change.
+- [ ] The J2 rename to `remote_uids` / `remote_uid_space` keeps every existing Graph account's
+      Uids, `UidValidity` and cached mail, with no resync.
 - [ ] A JMAP account coexists with IMAP and Graph accounts in the folder pane, unified inbox,
       search, notifications and per-account settings.
 - [ ] Calendars, contacts and tasks still come from `lookout-dav`/`lookout-graph`; no JMAP PIM
