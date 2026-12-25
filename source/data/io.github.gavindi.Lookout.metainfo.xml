@@ -75,6 +75,11 @@
     <color type="primary" scheme_preference="dark">#006cb7</color>
   </branding>
   <releases>
+    <release version="0.9.331" date="2026-12-26">
+      <description>
+        <p>Light mode is now light throughout. The folder pane, the mini calendar and the side panes in Calendar, People and Tasks no longer stay dark, and text and icons are easier to read. The ribbon keeps its dark grey and white icons in both modes. The System theme is now the default and follows the desktop as it switches between light and dark. If Lookout was set to Flat Dark, it moves to System once; choose Flat Dark again in Settings to keep the app dark.</p>
+      </description>
+    </release>
     <release version="0.9.330" date="2026-12-25">
       <description>
         <p>Deleting, moving, marking or flagging a message now takes effect on the mail server straight away, even while a folder is still syncing. The sync pauses to let your change through and then carries on where it left off. Deleting several messages in a row is faster, and a change made just as the connection drops is now sent after Lookout reconnects instead of being lost.</p>

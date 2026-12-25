@@ -727,7 +727,7 @@ pub fn build() -> ConfigView {
     let theme_model = gtk::StringList::new(&["System", "Flat Dark", "Flat Light"]);
     let theme_row = adw::ComboRow::builder()
         .title("Theme")
-        .subtitle("Flat Dark is the classic Lookout look; System follows the desktop scheme")
+        .subtitle("System follows the desktop; Flat Dark and Flat Light stay dark or light")
         .model(&theme_model)
         .build();
     appearance_group.add(&theme_row);
@@ -774,7 +774,10 @@ pub fn build() -> ConfigView {
     // Dimming applies to whichever background is currently shown - the
     // bundled artwork included - so this row is always enabled; the caller
     // just seeds it with the stored brightness at startup.
-    let background_brightness_row = adw::ActionRow::builder().title("Background dimming").subtitle("Reduce the background toward black").build();
+    let background_brightness_row = adw::ActionRow::builder()
+        .title("Background dimming")
+        .subtitle("Fade the background toward black, or toward white in light mode")
+        .build();
     let background_brightness_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.05);
     background_brightness_scale.set_value(0.75);
     background_brightness_scale.set_draw_value(false);

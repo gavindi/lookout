@@ -1914,11 +1914,7 @@ pub fn rebuild_contacts_list_ui(
 
     if entries.is_empty() {
         if favourites_only {
-            let icon = crate::window::svg_image(
-                "/io/github/gavindi/Lookout/icons/no-favourite-contacts.svg",
-                include_bytes!("../../../data/resources/icons/no-favourite-contacts.svg"),
-                96,
-            );
+            let icon = crate::window::symbolic_image("no-favourite-contacts-symbolic", "starred-symbolic", 96);
             icon.add_css_class("empty-state-icon");
             let label = gtk::Label::builder()
                 .label("No stars in the sky. Makes me wonder why, I'm still gazing.")
@@ -1940,11 +1936,7 @@ pub fn rebuild_contacts_list_ui(
                 row.set_vexpand(true);
             }
         } else if contact_lists_only {
-            let icon = crate::window::svg_image(
-                "/io/github/gavindi/Lookout/icons/no-contact-groups.svg",
-                include_bytes!("../../../data/resources/icons/no-contact-groups.svg"),
-                96,
-            );
+            let icon = crate::window::symbolic_image("no-contact-groups-symbolic", "system-users-symbolic", 96);
             icon.add_css_class("empty-state-icon");
             let label = gtk::Label::builder()
                 .label("Listen to all the translations of the stories across the sky\nWe drew our own constellations")

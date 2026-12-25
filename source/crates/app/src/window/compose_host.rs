@@ -454,7 +454,7 @@ pub(crate) fn show_composer_in_reading_pane_full(
             // close handler below performs the pop-back-in (the same path
             // as the window's own close button, minus the "already
             // finished" branch).
-            let back_button = gtk::Button::from_icon_name(crate::window::themed_icon_name(&["popin1", "go-previous-symbolic", "go-back-symbolic"]));
+            let back_button = gtk::Button::from_icon_name(crate::window::themed_icon_name(&["popin1-symbolic", "go-previous-symbolic", "go-back-symbolic"]));
             back_button.set_tooltip_text(Some("Back to main window"));
             {
                 let win = win.clone();

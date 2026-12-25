@@ -260,8 +260,8 @@ fn build_folder_row(
 pub fn build_window(app: &adw::Application, worker: Rc<Worker>) -> adw::ApplicationWindow {
     // The theme stack (base palette + bundled flat-token theme + custom
     // accent) registers before any other CSS provider so the app's rules can
-    // reference its `lookout-*` tokens. Seeded from GSettings when the Config
-    // rows are wired further down.
+    // reference its `lookout-*` tokens. The saved theme is applied as soon as
+    // the settings are resolved below.
     let theme_manager = crate::theme::ThemeManager::install();
     crate::style::install();
     // Privacy mode's blur provider (Config → Advanced → "Blur sensitive
@@ -287,6 +287,10 @@ pub fn build_window(app: &adw::Application, worker: Rc<Worker>) -> adw::Applicat
     // `UiState` exists. One-time imports of the pre-GSettings plain files
     // run before the first reads below.
     let settings = Rc::new(crate::settings::resolve());
+    // Applied before any widget is built, so the window never flashes the
+    // wrong light/dark scheme.
+    crate::theme::migrate_saved_theme(&settings);
+    theme_manager.apply(&settings.get_string(crate::theme::THEME_ID_KEY), Some(&settings.get_string(crate::theme::ACCENT_COLOR_KEY)));
     // Mirror the folder-name preference before the folder pane is built
     // (UX-03); the Config switch keeps the mirror in step afterwards.
     crate::settings::set_use_server_folder_names(settings.get_bool(crate::settings::MAIL_USE_SERVER_FOLDER_NAMES));
@@ -2470,11 +2474,7 @@ pub fn build_window(app: &adw::Application, worker: Rc<Worker>) -> adw::Applicat
     // (or nothing is selected at all) - see `refresh_message_loading_state`,
     // which picks between "loading" and "empty" by whether a sync is still
     // outstanding.
-    let message_empty_icon = svg_image(
-        "/io/github/gavindi/Lookout/icons/empty-bird-1.svg",
-        include_bytes!("../../../data/resources/icons/empty-bird-1.svg"),
-        96,
-    );
+    let message_empty_icon = symbolic_image("empty-bird-1-symbolic", "mail-unread-symbolic", 96);
     message_empty_icon.add_css_class("empty-state-icon");
     let message_empty_title = gtk::Label::builder().label("Folder is empty").css_classes(["heading"]).build();
     let message_empty_subtitle = gtk::Label::builder().label("The stars were bright, Fernando.").css_classes(["dim-label"]).build();
@@ -5210,7 +5210,7 @@ pub fn build_window(app: &adw::Application, worker: Rc<Worker>) -> adw::Applicat
         .popover(&export_contacts_popover)
         .build();
     let manage_groups_button = gtk::Button::with_label("Manage groups…");
-    let open_contacts_window_button = gtk::Button::from_icon_name(crate::window::themed_icon_name(&["popout1", "window-new-symbolic", "view-restore-symbolic"]));
+    let open_contacts_window_button = gtk::Button::from_icon_name(crate::window::themed_icon_name(&["popout1-symbolic", "window-new-symbolic", "view-restore-symbolic"]));
     open_contacts_window_button.set_tooltip_text(Some("Open the People screen in its own window"));
     let contacts_band = crate::ribbon::RibbonBand::new(&ribbon_style, &["toolbar"]);
     contacts_band.group("New", |group| {
@@ -5233,7 +5233,7 @@ pub fn build_window(app: &adw::Application, worker: Rc<Worker>) -> adw::Applicat
     });
     contacts_band.standalone().button(
         &open_contacts_window_button,
-        crate::window::themed_icon_name(&["popout1", "window-new-symbolic", "view-restore-symbolic"]),
+        crate::window::themed_icon_name(&["popout1-symbolic", "window-new-symbolic", "view-restore-symbolic"]),
         "Open in window",
     );
     let contacts_command_toolbar = contacts_band.root().clone();
@@ -5759,7 +5759,7 @@ pub fn build_window(app: &adw::Application, worker: Rc<Worker>) -> adw::Applicat
             let people_title = adw::WindowTitle::new("People", "");
             crate::privacy::mark_ui(&people_title);
             header.set_title_widget(Some(&people_title));
-            let back_button = gtk::Button::from_icon_name(crate::window::themed_icon_name(&["popin1", "go-previous-symbolic", "go-back-symbolic"]));
+            let back_button = gtk::Button::from_icon_name(crate::window::themed_icon_name(&["popin1-symbolic", "go-previous-symbolic", "go-back-symbolic"]));
             back_button.set_tooltip_text(Some("Return the People screen to the main window"));
             header.pack_start(&back_button);
             {
@@ -6176,8 +6176,8 @@ pub fn build_window(app: &adw::Application, worker: Rc<Worker>) -> adw::Applicat
         });
     }
 
-    // Menu bar + icon toolbar grouped onto their own shared black
-    // background, rather than each row painting (or not painting) its own.
+    // Menu bar + icon toolbar grouped into one rounded box, whose light or
+    // dark band shows behind the menu bar and as a frame around the strip.
     // Rounded like the icon toolbar's grey subgroup, and margined so the
     // corners show against the window background image.
     let toolbars_box = gtk::Box::builder()
@@ -6278,8 +6278,8 @@ pub fn build_window(app: &adw::Application, worker: Rc<Worker>) -> adw::Applicat
     let window_overlay = gtk::Overlay::new();
     window_overlay.set_child(Some(&background));
     // The dimming layer between the background image and the app content:
-    // an opaque-black widget whose opacity (1 - brightness) darkens a
-    // user-picked background toward black per Config → Appearance →
+    // an opaque widget (black, or white in light mode) whose opacity
+    // (1 - brightness) fades the background toward that colour per Config → Appearance →
     // "Background dimming". `can_target(false)` keeps it click-through.
     // Starts at 50% opacity - the bundled artwork's default brightness. A
     // custom background overrides this below with its own stored GSettings
@@ -9737,8 +9737,8 @@ pub fn build_window(app: &adw::Application, worker: Rc<Worker>) -> adw::Applicat
         config_view.start_at_login_row.set_active(persisted.get_bool(crate::settings::START_AT_LOGIN));
         config_view.close_to_background_row.set_active(persisted.get_bool(crate::settings::CLOSE_TO_BACKGROUND));
         // Theme rows: seeding fires the notify handlers above, which apply
-        // the persisted theme/accent through the ThemeManager, so startup
-        // can't drift from what was saved.
+        // the persisted theme/accent through the ThemeManager again (it was
+        // first applied when the settings were resolved).
         let theme_id = persisted.get_string(crate::theme::THEME_ID_KEY);
         config_view.theme_row.set_selected(crate::theme::theme_index(&theme_id));
         let accent = persisted.get_string(crate::theme::ACCENT_COLOR_KEY);
@@ -12146,14 +12146,14 @@ pub fn build_window(app: &adw::Application, worker: Rc<Worker>) -> adw::Applicat
         let worker = worker.clone();
         let chat_entry = lookout_view.chat_entry.clone();
         let chat_button = lookout_view.chat_button.clone();
-        let chat_output = lookout_view.chat_output.clone();
+        let chat_page = lookout_view.chat_page.clone();
         let chat_button_for_click = chat_button.clone();
         let chat_entry_for_activate = chat_entry.clone();
         let ask_assistant: Rc<dyn Fn()> = Rc::new(move || {
             let prompt = chat_entry.text().trim().to_string();
             let prompt = if prompt.is_empty() { "Summarize my inbox".to_string() } else { prompt };
             chat_button.set_sensitive(false);
-            chat_output.load_html(&crate::lookout_view::chat_loading_document(), None);
+            chat_page.show(crate::lookout_view::ChatPage::Loading);
             let context = {
                 // The upcoming-occurrences union the dashboard's own
                 // "Upcoming events" card reads from (`window.rs`'s
@@ -12188,15 +12188,14 @@ pub fn build_window(app: &adw::Application, worker: Rc<Worker>) -> adw::Applicat
                 .await;
                 let _ = result_tx.send(result).await;
             });
-            let chat_output = chat_output.clone();
+            let chat_page = chat_page.clone();
             let chat_button = chat_button.clone();
             glib::spawn_future_local(async move {
                 let Ok(result) = result_rx.recv().await else { return };
-                let document = match result {
-                    Ok(reply) => crate::lookout_view::chat_document(&crate::lookout_view::chat_reply_cards_html(&reply)),
-                    Err(e) => crate::lookout_view::chat_error_document(&e),
-                };
-                chat_output.load_html(&document, None);
+                chat_page.show(match result {
+                    Ok(reply) => crate::lookout_view::ChatPage::Reply(crate::lookout_view::chat_reply_cards_html(&reply)),
+                    Err(e) => crate::lookout_view::ChatPage::Error(e.to_string()),
+                });
                 chat_button.set_sensitive(true);
             });
         });
@@ -12219,7 +12218,7 @@ pub fn build_window(app: &adw::Application, worker: Rc<Worker>) -> adw::Applicat
     // `open_uri_in_default_browser`, the same treatment the reading pane
     // gives an ordinary link. The WebView itself never navigates either way.
     //
-    // Critical: every `chat_output.load_html(...)` call (the "Asking the
+    // Critical: every `ChatPages` load (the "Asking the
     // assistant…" placeholder, then the real reply) is *itself* a
     // NavigationAction decision, not just a real click - exactly the
     // distinction the reading pane's handler documents and relies on

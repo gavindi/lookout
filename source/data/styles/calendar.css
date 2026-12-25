@@ -67,7 +67,7 @@
     padding: 4px 6px;
 }
 .mini-calendar-today {
-    color: @accent_bg_color;
+    color: @accent_color;
 }
 .calendar-account-header {
     font-weight: bold;

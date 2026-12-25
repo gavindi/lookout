@@ -1,7 +1,7 @@
 /* Flat Dark: the classic Lookout look, expressed as token overrides. Where
    `base.css` is scheme-aware (muted text, row separators, chips), this theme
-   re-pins the original hardcoded dark values so the UI is identical to
-   pre-theming Lookout in any scheme. */
+   re-pins the original hardcoded dark values. Used by the Flat Dark theme, and
+   by System on a dark desktop; the app is always in dark mode with it. */
 @define-color lookout-unread #4d9dff;
 @define-color lookout-muted #a9b7c6;
 @define-color lookout-column-header-fg #8a97a5;

@@ -325,6 +325,17 @@ pub(crate) fn nav_rail_image(resource_path: &str, fallback: &'static [u8]) -> gt
     svg_image(resource_path, fallback, 28)
 }
 
+/// A fixed-size image of a bundled single-colour icon. Drawn by icon name
+/// rather than decoded like [`svg_image`], so GTK paints it in the
+/// surrounding text colour and it stays visible in light and dark mode.
+/// `fallback` is a stock icon for builds whose GResource bundle couldn't be
+/// compiled.
+pub(crate) fn symbolic_image(name: &'static str, fallback: &'static str, pixel_size: i32) -> gtk::Image {
+    let image = gtk::Image::from_icon_name(themed_icon_name(&[name, fallback]));
+    image.set_pixel_size(pixel_size);
+    image
+}
+
 /// Keeps the favorite star's icon and tooltip in step with its pressed state.
 pub(crate) fn apply_favorite_visual(button: &gtk::ToggleButton, starred: bool) {
     let icon = if starred {
@@ -337,20 +348,19 @@ pub(crate) fn apply_favorite_visual(button: &gtk::ToggleButton, starred: bool) {
 }
 
 /// The Pin/Unpin glyph for a given "is this pinned" state - the bundled
-/// `pinned-1`/`unpinned-1` icons (filled/outline pin shapes, `data/resources/
+/// `pinned-1-symbolic`/`unpinned-1-symbolic` icons (filled/outline pin shapes, `data/resources/
 /// icons/`), falling back to the generic themed pin icon (and then a
 /// universally-available one) if the resource bundle isn't compiled in (see
 /// `resources.rs`'s "best-effort" bundle doc comment). In Fluent mode the
-/// pack's symbolic pins replace that full-colour artwork, because GTK only
-/// recolours names ending in `-symbolic`.
+/// pack's own pins replace that artwork.
 pub(crate) fn pin_icon_name(pinned: bool) -> &'static str {
     if crate::icon_style::is_fluent() {
         return if pinned { "view-pin-symbolic" } else { "pin-off-symbolic" };
     }
     if pinned {
-        themed_icon_name(&["pinned-1", "view-pin-symbolic", "mail-mark-important-symbolic"])
+        themed_icon_name(&["pinned-1-symbolic", "view-pin-symbolic", "mail-mark-important-symbolic"])
     } else {
-        themed_icon_name(&["unpinned-1", "view-pin-symbolic", "mail-mark-important-symbolic"])
+        themed_icon_name(&["unpinned-1-symbolic", "view-pin-symbolic", "mail-mark-important-symbolic"])
     }
 }
 

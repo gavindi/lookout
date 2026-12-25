@@ -2248,11 +2248,7 @@ pub fn build_compose_view(
     // formatting controls stay ahead of it) and carries the bundled
     // signature icon instead of a text label, matching the toolbar's other
     // icon buttons.
-    let signature_image = crate::window::svg_image(
-        "/io/github/gavindi/Lookout/icons/signature-1.svg",
-        include_bytes!("../../../data/resources/icons/signature-1.svg"),
-        18,
-    );
+    let signature_image = crate::window::symbolic_image("signature-1-symbolic", "document-edit-symbolic", 18);
     let signature_button = gtk::MenuButton::builder()
         .child(&signature_image)
         .css_classes(["flat"])
@@ -2811,7 +2807,7 @@ pub fn build_compose_view(
         );
     }
     rich_toggle.bind_property("active", &light_view_button, "sensitive").sync_create().build();
-    let pop_out_button = gtk::Button::from_icon_name(crate::window::themed_icon_name(&["popout1", "window-new-symbolic", "view-restore-symbolic"]));
+    let pop_out_button = gtk::Button::from_icon_name(crate::window::themed_icon_name(&["popout1-symbolic", "window-new-symbolic", "view-restore-symbolic"]));
     pop_out_button.set_tooltip_text(Some("Pop out compose window"));
 
     let top_row = gtk::Box::builder()

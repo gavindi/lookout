@@ -44,6 +44,9 @@ pub const BACKGROUND_WALLPAPER_ENABLED: &str = "background-wallpaper-enabled";
 pub const WINDOW_BACKGROUND_PATH: &str = "window-background-path";
 pub const BACKGROUND_BRIGHTNESS: &str = "background-brightness";
 pub const THEME_ID: &str = "theme-id";
+/// Whether the one-time move off an unchosen `flat-dark` has run (see
+/// `theme::migrate_saved_theme`).
+pub const THEME_SYSTEM_MIGRATED: &str = "theme-system-migrated";
 pub const ACCENT_COLOR: &str = "accent-color";
 /// How the command ribbon lays its actions out: one of the two
 /// `ribbon::RibbonMode` codes ("simplified" default, "classic").
@@ -388,6 +391,7 @@ fn defaults() -> HashMap<&'static str, Value> {
     map.insert(WINDOW_BACKGROUND_PATH, Value::String(String::new()));
     map.insert(BACKGROUND_BRIGHTNESS, Value::Double(0.75));
     map.insert(THEME_ID, Value::String(crate::theme::DEFAULT_THEME.into()));
+    map.insert(THEME_SYSTEM_MIGRATED, Value::Bool(false));
     map.insert(ACCENT_COLOR, Value::String(String::new()));
     map.insert(LAYOUT_FOLDER_PANE, Value::Bool(true));
     map.insert(LAYOUT_READING_PANE, Value::Bool(true));
@@ -1310,7 +1314,7 @@ mod tests {
         assert_eq!(store.get_string(ASSISTANT_API_URL), "");
         assert_eq!(store.get_string(ASSISTANT_AGENT), "");
         assert_eq!(store.get_double(BACKGROUND_BRIGHTNESS), 0.75);
-        assert_eq!(store.get_string(THEME_ID), "flat-dark");
+        assert_eq!(store.get_string(THEME_ID), "system");
         assert_eq!(store.get_string(ACCENT_COLOR), "");
         assert_eq!(store.get_string(LAYOUT_SPACING), "medium");
         assert_eq!(store.get_string(MARK_AS_READ_MODE), "on-selection-change");

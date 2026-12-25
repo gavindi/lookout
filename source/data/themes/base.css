@@ -1,27 +1,33 @@
 /* The base named-color palette: every `lookout-*` token the app's CSS rules
    reference, with a value that either follows the active color scheme
-   (`@theme_*` / `@accent_color` references, re-resolved whenever the system
-   switches light/dark) or is deliberately fixed because it was chosen to read
-   consistently against the window background artwork in both schemes.
+   (`@theme_*` / `@accent_color` references, re-resolved whenever the app
+   switches light/dark) or is fixed. The fixed surfaces here are the dark ones;
+   `flat-light.css` replaces them in light mode.
 
    Bundled flat-token themes (`flat-dark.css`, `flat-light.css`) override the
-   tokens they care about; "System" selects this file alone. `theme.rs` loads
-   this first, then the selected theme's overrides, then any custom accent
-   color, all into one display-level CssProvider at APPLICATION priority (so
-   the app's own rules, which only reference these tokens, always win). */
+   tokens they care about; "System" uses whichever matches the desktop's
+   light/dark setting. `theme.rs` loads this first, then those overrides, then
+   any custom accent color, all into one display-level CssProvider at
+   APPLICATION priority (so the app's own rules, which only reference these tokens, always win). */
 
 /* --- Surfaces ---------------------------------------------------------- */
 
 /* The translucent pane fill (the folder/config cards and the Calendar view's
-   main panel): fixed black so the window background artwork reads through
-   identically in both schemes. */
+   main panel): black, so the window background artwork reads through. */
 @define-color lookout-pane-bg rgba(0, 0, 0, 0.5);
-/* The overlay that dims the window background toward black. */
+/* The overlay that fades the window background: black here, white in light
+   mode. */
 @define-color lookout-dim #000000;
-/* The menu bar's full-width band. */
+/* The menu bar row (File, Home, View…) and the thin frame around the ribbon
+   strip under it. `flat-light.css` makes them light. */
 @define-color lookout-toolbar-band #000000;
-/* The icon toolbar strip and the checked ribbon tab. */
+/* The icon toolbar strip and the checked ribbon tab: the same grey, with the
+   same light ink, in light and dark mode. No theme overrides these. */
 @define-color lookout-icon-toolbar-bg #2e2e32;
+@define-color lookout-icon-toolbar-fg #ffffff;
+@define-color lookout-icon-toolbar-success #78e9ab;
+@define-color lookout-icon-toolbar-warning #ffc352;
+@define-color lookout-icon-toolbar-error #ff938c;
 /* The search entry in the message-list pane header. */
 @define-color lookout-header-search-bg #202020;
 /* Message-list section header bands. */
@@ -48,8 +54,7 @@
 @define-color lookout-file-tile-border alpha(@theme_fg_color, 0.14);
 /* Options' category pane (the second-level list beside the File rail): a
    neutral panel in both themes, with the selected category tinted by the
-   accent. `@lookout-icon-toolbar-bg` is already scheme-correct (dark panel in
-   the base palette, theme background in `flat-light.css`). */
+   accent. */
 @define-color lookout-file-options-nav-bg @lookout-icon-toolbar-bg;
 @define-color lookout-file-options-nav-active-bg alpha(@accent_bg_color, 0.24);
 
@@ -58,10 +63,12 @@
 /* Unread accent, folder unread counts and the dashboard count. Follows the
    accent so every blue accent in the app stays one axis. */
 @define-color lookout-unread @accent_color;
-/* Warm subject colour for read messages. Fixed: works on both schemes. */
+/* Warm subject colour for read messages. `flat-light.css` darkens it. */
 @define-color lookout-subject #c1815c;
 /* Muted metadata (read dates, previews). Scheme-aware. */
 @define-color lookout-muted alpha(@theme_fg_color, 0.6);
+/* The body preview under each message, a step quieter than the metadata. */
+@define-color lookout-preview alpha(@lookout-muted, 0.75);
 /* Column-header labels. Scheme-aware. */
 @define-color lookout-column-header-fg alpha(@theme_fg_color, 0.5);
 /* Hairline row separators across the message list. Scheme-aware. */
@@ -69,11 +76,11 @@
 
 /* --- Message-list tints -------------------------------------------------- */
 
-/* The subject bar above the reading pane. Fixed translucent white so it
-   reads against the artwork in both schemes. */
+/* The subject bar above the reading pane. Translucent white over the dark
+   artwork. */
 @define-color lookout-subject-bar-bg rgba(255, 255, 255, 0.05);
 @define-color lookout-subject-bar-border rgba(255, 255, 255, 0.08);
-/* Conversation header rows and the participant-count pill. Fixed: these sit
+/* Conversation header rows and the participant-count pill. These sit
    directly over the artwork. */
 @define-color lookout-thread-row-bg rgba(255, 255, 255, 0.04);
 @define-color lookout-thread-count-bg rgba(255, 255, 255, 0.08);
@@ -99,5 +106,5 @@
 
 /* --- Tasks ----------------------------------------------------------------- */
 
-/* Overdue task text: the standard error red, legible on both schemes. */
+/* Overdue task text: a light error red; `flat-light.css` darkens it. */
 @define-color lookout-task-overdue #f66151;

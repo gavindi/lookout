@@ -29,8 +29,8 @@ button.list-header-action {
     padding: 0;
 }
 /* The empty-state placeholder's icon (empty mail folders, the empty
-   Favourites bucket): the artwork is drawn white, so it reads best at
-   reduced opacity against the pane in both schemes. */
+   Favourites bucket): symbolic artwork in the text colour, at reduced
+   opacity so it stays in the background. */
 .empty-state-icon {
     opacity: 0.5;
 }
@@ -72,8 +72,7 @@ button.list-header-action {
     color: @lookout-subject;
 }
 .message-preview {
-    color: @lookout-muted;
-    opacity: 0.75;
+    color: @lookout-preview;
     font-size: 0.95em;
 }
 /* The category chip strip (UX-28), a line of its own under the

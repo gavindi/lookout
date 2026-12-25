@@ -6,10 +6,10 @@ paned > separator {
     min-height: 12px;
 }
 
-/* The black widget overlaid on the window background image while the
+/* The widget overlaid on the window background image while the
    user dims it (Config → Appearance → 'Background dimming'): its
-   opacity, set from the widget, controls how much the image darkens
-   toward black. */
+   opacity, set from the widget, controls how much the image fades
+   toward black (toward white in light mode). */
 .window-background-dim {
     background-color: @lookout-dim;
 }
@@ -29,12 +29,19 @@ paned > separator {
     min-width: 6px;
     min-height: 6px;
 }
+/* The menu bar row and the ribbon strip share one rounded box. Its colour
+   shows behind the menu bar and as a thin frame around the strip, and
+   follows light and dark mode; the strip's own colour doesn't. */
 .window-toolbars-background {
     background-color: @lookout-toolbar-band;
     border-radius: 8px;
 }
 .window-icon-toolbar-background {
     background-color: @lookout-icon-toolbar-bg;
+    color: @lookout-icon-toolbar-fg;
+    /* Some stock icons carry status-coloured parts. Keep those at their
+       dark-mode colours too; the light-mode ones are too dark on the grey. */
+    -gtk-icon-palette: success @lookout-icon-toolbar-success, warning @lookout-icon-toolbar-warning, error @lookout-icon-toolbar-error;
     border-radius: 8px;
 }
 

@@ -1,21 +1,28 @@
-/* Flat Light: light surfaces for a light system scheme. Panels lose the
-   black translucency and become theme-coloured translucency, the fixed dark
+/* Flat Light: light surfaces. Used by the Flat Light theme, and by System on a
+   light desktop; the app is always in light mode with it. Panels lose the
+   black translucency and become theme-coloured translucency, the message-list
    bands become theme-coloured, and the fixed status hues shift darker so
    they keep contrast on light backgrounds. */
-@define-color lookout-pane-bg alpha(@theme_bg_color, 0.85);
+/* The menu bar (File, Home, View…) and the frame around the ribbon strip turn
+   light; the strip itself keeps its colours, see `base.css`. */
 @define-color lookout-toolbar-band @theme_bg_color;
-@define-color lookout-icon-toolbar-bg @theme_bg_color;
+/* As see-through as the dark panes, so the wallpaper shows equally in both. */
+@define-color lookout-pane-bg alpha(@theme_bg_color, 0.5);
+/* The wallpaper fades toward white, so dark text drawn on it stays legible. */
+@define-color lookout-dim #ffffff;
 @define-color lookout-header-search-bg @theme_base_color;
 @define-color lookout-section-header-bg alpha(@theme_bg_color, 0.9);
 @define-color lookout-column-header-bg alpha(@theme_bg_color, 0.85);
-@define-color lookout-subject #b06a3f;
-@define-color lookout-muted alpha(@theme_fg_color, 0.55);
-@define-color lookout-column-header-fg alpha(@theme_fg_color, 0.55);
+@define-color lookout-subject #96532b;
+@define-color lookout-muted alpha(@theme_fg_color, 0.78);
+@define-color lookout-preview alpha(@theme_fg_color, 0.72);
+@define-color lookout-column-header-fg alpha(@theme_fg_color, 0.78);
 @define-color lookout-row-separator alpha(@theme_fg_color, 0.1);
 @define-color lookout-subject-bar-bg alpha(@theme_fg_color, 0.04);
 @define-color lookout-subject-bar-border alpha(@theme_fg_color, 0.08);
 @define-color lookout-thread-row-bg alpha(@theme_fg_color, 0.04);
 @define-color lookout-thread-count-bg alpha(@theme_fg_color, 0.08);
+@define-color lookout-task-overdue #c01c28;
 
 /* File (Backstage): the navigation rail is the accent, with on-accent ink and
    no separate marker - the filled rail itself marks the page in view, as in
@@ -25,3 +32,5 @@
 @define-color lookout-file-nav-hover-bg alpha(@accent_fg_color, 0.12);
 @define-color lookout-file-nav-active-bg alpha(@accent_fg_color, 0.22);
 @define-color lookout-file-nav-marker transparent;
+/* Options' category pane: a light panel, not the ribbon strip's grey. */
+@define-color lookout-file-options-nav-bg @theme_bg_color;

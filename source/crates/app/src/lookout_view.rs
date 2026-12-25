@@ -114,6 +114,9 @@ pub struct LookoutView {
     pub chat_entry: gtk::Entry,
     pub chat_button: gtk::Button,
     pub chat_output: webkit::WebView,
+    /// What `chat_output` shows. The caller sets pages through this rather
+    /// than loading HTML itself, so they follow light and dark mode.
+    pub chat_page: Rc<ChatPages>,
     contacts_list: gtk::Box,
     histogram_area: gtk::DrawingArea,
     histogram: Rc<RefCell<[i64; 24]>>,
@@ -169,11 +172,11 @@ pub fn build_lookout_view() -> LookoutView {
         .build();
     // The assistant's reply cards are HTML; "All text" mode blurs the view.
     crate::privacy::mark_blur_all(&chat_output);
-    // The card sits on the dashboard's dark scrim; a transparent view
+    // The card sits on the dashboard's translucent pane; a transparent view
     // background (plus the document's own `background: transparent` rule,
     // see `chat_document`) keeps WebKit from painting its default white.
     chat_output.set_background_color(&gtk::gdk::RGBA::new(0.0, 0.0, 0.0, 0.0));
-    chat_output.load_html(&chat_empty_document(), None);
+    let chat_page = ChatPages::new(&chat_output);
     chat_box.append(&chat_output);
 
     let (histogram_card, histogram_box) = section_card("Emails by time of day");
@@ -219,6 +222,7 @@ pub fn build_lookout_view() -> LookoutView {
         chat_entry,
         chat_button,
         chat_output,
+        chat_page,
         contacts_list,
         histogram_area,
         histogram,
@@ -657,77 +661,153 @@ fn render_card(section: Section) -> String {
 /// the reading pane's CSP wrapper at the images-allowed level - remote
 /// images may load, everything else remote stays blocked - with an
 /// explicit `background: transparent` rule so the card shows the
-/// dashboard's dark scrim behind the reply instead of WebKit's default
-/// white, and a grey default text colour (`#e5e5e5`, the 90% grey of the
-/// CSS/SVG grey ramp) so uncoloured reply text is readable on that scrim
-/// without being stark white. Links get an explicit `a`/`a:visited` colour
-/// (`#4d9dff`, the same accent the app already uses for unread badges in
+/// dashboard's pane behind the reply instead of WebKit's default white, and
+/// a default text colour readable on that pane: on dark, `#e5e5e5` (the 90%
+/// grey of the CSS/SVG grey ramp), readable without being stark white; on
+/// light (`dark` false), a near-black. The view can't tell which applies by
+/// itself, so [`ChatPages`] passes it in. Links get an explicit `a`/`a:visited` colour
+/// (on dark `#4d9dff`, the same accent the app already uses for unread badges in
 /// its dark theme, see `flat-dark.css`'s `@lookout-unread`) rather than the
 /// WebKit UA stylesheet's default link blue, which reads low-contrast on
-/// this dark scrim; everything the agent styles itself still wins.
+/// a dark pane; everything the agent styles itself still wins.
 ///
 /// Also carries the `.lookout-card`/`.lookout-card-title` rules
 /// `chat_reply_cards_html` wraps each section in: WebKit's CSS engine can't
 /// see libadwaita's `.card` style or its theme variables, so the look is
-/// approximated with literal translucent-white-on-dark values (in the same
-/// spirit as this function's own literal `#e5e5e5`) rather than reused from
+/// approximated with literal translucent values rather than reused from
 /// the native dashboard cards' `section_card` GTK styling. These rules are
 /// simply unused (harmless dead CSS) in the empty/loading/error documents,
 /// which never emit a `.lookout-card` element.
-pub fn chat_document(html: &str) -> String {
+pub fn chat_document(html: &str, dark: bool) -> String {
+    let (text, link, card, border) = if dark {
+        ("#e5e5e5", "#4d9dff", "rgba(255, 255, 255, 0.07)", "rgba(255, 255, 255, 0.09)")
+    } else {
+        ("#2e2e32", "#1a5fb4", "rgba(255, 255, 255, 0.7)", "rgba(0, 0, 0, 0.12)")
+    };
     let styled = format!(
-        "<style>html, body {{ background: transparent; color: #e5e5e5; }}\
-         a, a:visited {{ color: #4d9dff; }}\
-         .lookout-card {{ background: rgba(255, 255, 255, 0.07); border: 1px solid rgba(255, 255, 255, 0.09); \
+        "<style>html, body {{ background: transparent; color: {text}; }}\
+         a, a:visited {{ color: {link}; }}\
+         .lookout-card {{ background: {card}; border: 1px solid {border}; \
          border-radius: 12px; margin: 6px; padding: 12px; box-sizing: border-box; }}\
-         .lookout-card-title {{ margin: 0 0 6px 0; font-size: 1.05em; font-weight: bold; color: #e5e5e5; }}\
+         .lookout-card-title {{ margin: 0 0 6px 0; font-size: 1.05em; font-weight: bold; color: {text}; }}\
          .lookout-card > *:first-child {{ margin-top: 0; }}\
          .lookout-card > *:last-child {{ margin-bottom: 0; }}</style>{html}"
     );
     crate::window::wrap_message_with_csp(&styled, true, false)
 }
 
+/// What the AI Chat view is showing.
+pub enum ChatPage {
+    /// Nothing asked yet.
+    Empty,
+    /// A question is in flight.
+    Loading,
+    /// The assistant's reply, as `chat_reply_cards_html` renders it.
+    Reply(String),
+    /// The question failed, with the reason.
+    Error(String),
+}
+
+impl ChatPage {
+    fn document(&self, dark: bool) -> String {
+        match self {
+            ChatPage::Empty => chat_empty_document(dark),
+            ChatPage::Loading => chat_loading_document(dark),
+            ChatPage::Reply(html) => chat_document(html, dark),
+            ChatPage::Error(message) => chat_error_document(message, dark),
+        }
+    }
+}
+
+/// Loads the AI Chat view's pages in colours matching the app's light/dark
+/// scheme, and reloads the current one when the scheme changes. (WebKit's own
+/// `prefers-color-scheme` doesn't follow libadwaita.)
+pub struct ChatPages {
+    view: gtk::glib::WeakRef<webkit::WebView>,
+    page: RefCell<ChatPage>,
+}
+
+impl ChatPages {
+    fn new(view: &webkit::WebView) -> Rc<Self> {
+        let pages = Rc::new(ChatPages {
+            view: view.downgrade(),
+            page: RefCell::new(ChatPage::Empty),
+        });
+        let weak = Rc::downgrade(&pages);
+        adw::StyleManager::default().connect_dark_notify(move |_| {
+            if let Some(pages) = weak.upgrade() {
+                pages.reload();
+            }
+        });
+        pages.reload();
+        pages
+    }
+
+    /// Replaces what the view shows.
+    pub fn show(&self, page: ChatPage) {
+        self.page.replace(page);
+        self.reload();
+    }
+
+    fn reload(&self) {
+        if let Some(view) = self.view.upgrade() {
+            let document = self.page.borrow().document(adw::StyleManager::default().is_dark());
+            view.load_html(&document, None);
+        }
+    }
+}
+
+/// The filter that keeps the black-stroked robot glyph visible.
+fn glyph_filter(dark: bool) -> &'static str {
+    if dark {
+        "invert(1)"
+    } else {
+        "none"
+    }
+}
+
 /// The empty-state document shown in the chat view before the first
 /// question is asked: no placeholder text, just the assistant robot glyph
 /// centred in the view. The artwork is the bundled `ai-1.svg` (see
 /// [`chat_empty_svg`]); its strokes are drawn black (the SVG's own
-/// `stroke-opacity="0.9"`), so the document lightens it with an `invert(1)`
-/// filter plus a 60% opacity - the app's `flat-dark` dashboard is a dark
-/// pane, and black-on-dark would be invisible (the same reasoning that drew
-/// the empty-folder bird white). The first real load ("Asking the
+/// `stroke-opacity="0.9"`), shown at 60% opacity; in dark mode the document
+/// lightens it with an `invert(1)` filter, because black-on-dark would be
+/// invisible. The first real load ("Asking the
 /// assistant…", then the reply) replaces this document.
-pub fn chat_empty_document() -> String {
+pub fn chat_empty_document(dark: bool) -> String {
     let svg = chat_empty_svg();
+    let filter = glyph_filter(dark);
     let fragment = format!(
         "<style>\
          body {{ margin: 0; display: flex; align-items: center; justify-content: center; min-height: 100%; }}\
          .chat-empty-icon {{ width: 88px; height: 88px; }}\
-         .chat-empty-icon svg {{ width: 88px; height: 88px; opacity: 0.6; filter: invert(1); }}\
+         .chat-empty-icon svg {{ width: 88px; height: 88px; opacity: 0.6; filter: {filter}; }}\
          </style>\
          <div class=\"chat-empty-icon\">{svg}</div>"
     );
-    chat_document(&fragment)
+    chat_document(&fragment, dark)
 }
 
 /// The document shown in the chat view while a question is in flight: the
 /// same robot glyph as the idle state (`chat_empty_document`), lightened
-/// the same `invert(1)` way, but pulsing - a soft opacity fade in and out -
+/// the same way in dark mode, but pulsing - a soft opacity fade in and out -
 /// instead of sitting static at a fixed 60%, so there's a visible sign of
 /// life for however long the configured assistant takes to answer. No
 /// placeholder text, matching the idle state's icon-only look; the reply
 /// (or [`chat_error_document`] on failure) replaces this document.
-pub fn chat_loading_document() -> String {
+pub fn chat_loading_document(dark: bool) -> String {
     let svg = chat_empty_svg();
+    let filter = glyph_filter(dark);
     let fragment = format!(
         "<style>\
          body {{ margin: 0; display: flex; align-items: center; justify-content: center; min-height: 100%; }}\
          .chat-loading-icon {{ width: 88px; height: 88px; }}\
-         .chat-loading-icon svg {{ width: 88px; height: 88px; filter: invert(1); animation: chat-icon-pulse 1.4s ease-in-out infinite; }}\
+         .chat-loading-icon svg {{ width: 88px; height: 88px; filter: {filter}; animation: chat-icon-pulse 1.4s ease-in-out infinite; }}\
          @keyframes chat-icon-pulse {{ 0%, 100% {{ opacity: 0.2; }} 50% {{ opacity: 0.6; }} }}\
          </style>\
          <div class=\"chat-loading-icon\">{svg}</div>"
     );
-    chat_document(&fragment)
+    chat_document(&fragment, dark)
 }
 
 /// The document shown when a question fails: the robot glyph recolored to
@@ -743,7 +823,7 @@ pub fn chat_loading_document() -> String {
 /// necessarily *this exact* one, whereas masking a solid `background-color`
 /// through the artwork's alpha channel (via [`chat_icon_data_uri`]) matches
 /// the target hex exactly regardless of the SVG's own stroke colors.
-pub fn chat_error_document(message: &str) -> String {
+pub fn chat_error_document(message: &str, dark: bool) -> String {
     let icon_uri = chat_icon_data_uri();
     let fragment = format!(
         "<style>\
@@ -758,7 +838,7 @@ pub fn chat_error_document(message: &str) -> String {
          <p class=\"chat-error-message\">{}</p>",
         escape_html(message)
     );
-    chat_document(&fragment)
+    chat_document(&fragment, dark)
 }
 
 /// The robot glyph artwork's raw bytes, through the app's asset pipeline:
@@ -1146,14 +1226,14 @@ mod tests {
 
     #[test]
     fn chat_document_carries_the_card_styling_rules() {
-        let doc = chat_document("");
+        let doc = chat_document("", true);
         assert!(doc.contains(".lookout-card"));
         assert!(doc.contains(".lookout-card-title"));
     }
 
     #[test]
     fn chat_document_gives_links_a_high_contrast_colour() {
-        let doc = chat_document("");
+        let doc = chat_document("", true);
         assert!(
             doc.contains("a, a:visited { color: #4d9dff; }"),
             "links get an explicit accent colour instead of the low-contrast UA default"
@@ -1162,7 +1242,7 @@ mod tests {
 
     #[test]
     fn chat_document_leads_with_the_csp_meta_and_makes_the_background_transparent() {
-        let doc = chat_document("<p>hi</p>");
+        let doc = chat_document("<p>hi</p>", true);
         assert!(
             doc.starts_with("<meta http-equiv=\"Content-Security-Policy\" content=\""),
             "the CSP meta leads the document"
@@ -1177,8 +1257,18 @@ mod tests {
     }
 
     #[test]
+    fn chat_documents_use_dark_ink_in_light_mode() {
+        for page in [ChatPage::Empty, ChatPage::Loading, ChatPage::Reply("<p>hi</p>".into()), ChatPage::Error("no".into())] {
+            let doc = page.document(false);
+            assert!(doc.contains("color: #2e2e32"), "dark text on the light pane");
+            assert!(!doc.contains("#e5e5e5"), "no light grey text left");
+            assert!(!doc.contains("invert(1)"), "the black artwork is not lightened");
+        }
+    }
+
+    #[test]
     fn chat_empty_document_centres_the_robot_glyph_with_no_placeholder_text() {
-        let doc = chat_empty_document();
+        let doc = chat_empty_document(true);
         assert!(!doc.contains("reply appears here"), "the placeholder text is gone");
         assert!(doc.contains("class=\"chat-empty-icon\""), "the robot glyph is present");
         assert!(doc.contains("display: flex; align-items: center; justify-content: center"), "the glyph is centred");
@@ -1194,7 +1284,7 @@ mod tests {
 
     #[test]
     fn chat_loading_document_pulses_the_robot_glyph() {
-        let doc = chat_loading_document();
+        let doc = chat_loading_document(true);
         assert!(doc.contains("class=\"chat-loading-icon\""), "the robot glyph is present");
         assert!(doc.contains("filter: invert(1)"), "the same lightening as the idle state");
         assert!(doc.contains("animation: chat-icon-pulse"), "the icon animates instead of sitting static");
@@ -1209,7 +1299,7 @@ mod tests {
 
     #[test]
     fn chat_error_document_recolors_the_glyph_red_and_keeps_the_message() {
-        let doc = chat_error_document("Failed: connection refused & timed out <retry>");
+        let doc = chat_error_document("Failed: connection refused & timed out <retry>", true);
         assert!(doc.contains("class=\"chat-error-icon\""), "the robot glyph is present, recolored");
         assert!(doc.contains("background-color: #e01b24"), "the app's standard error red");
         assert!(

@@ -4,6 +4,7 @@
 }
 .ribbon-tab:checked {
     background-color: @lookout-icon-toolbar-bg;
+    color: @lookout-icon-toolbar-fg;
 }
 
 /* The command ribbon's groups: a run of controls parted from its
