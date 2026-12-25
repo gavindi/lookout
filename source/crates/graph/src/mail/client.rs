@@ -57,6 +57,7 @@ const MAX_ATTACHMENTS: usize = 250;
 const MAX_SEARCH_RESULTS: usize = 1000;
 
 /// The mail-property HTTP operations, over a shared [`GraphClient`].
+#[derive(Clone)]
 pub struct MailClient {
     graph: GraphClient,
 }

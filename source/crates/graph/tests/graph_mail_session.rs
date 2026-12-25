@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use lookout_core::{parse_imip_method, AccountId, ImipMethod, MailboxId, SystemFlagBit, Uid};
 use lookout_graph::{graph_mailbox_id, run_graph_mail_session, GraphClient, GraphMailSessionConfig, MailClient, TokenProvider};
 use lookout_mail::body::parse_body;
-use lookout_mail::session::{AccountCommand, AccountEvent, ConnectionState};
+use lookout_mail::session::{AccountCommand, AccountEvent, CommandSender, ConnectionState};
 use lookout_mail::{remove_account_cache, Cache};
 use serde_json::{json, Value};
 use wiremock::matchers::{body_partial_json, method, path};
@@ -320,6 +320,99 @@ async fn offline_graph_session_makes_no_request_and_queues_until_online() {
         }
     }
     let _ = commands.send(AccountCommand::Shutdown).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), session).await;
+    let _ = remove_account_cache(&account_id);
+}
+
+/// A delete made while a folder's delta is still being read goes to Graph
+/// straight away, not after the read, and the out-of-date page that arrives
+/// afterwards doesn't bring the message back.
+#[tokio::test]
+async fn a_delete_during_a_slow_delta_is_sent_at_once_and_stays_deleted() {
+    const SLOW: Duration = Duration::from_secs(2);
+    let account_id = temp_account();
+    let server = MockServer::start().await;
+    // Mounted first, so it wins over `mount_graph`'s empty page: a page read
+    // before the delete, still listing the message as present.
+    let mut stale = fixture(include_str!("../../../test-fixtures/outlook/message-summary-delta.json"));
+    stale["@odata.deltaLink"] = json!(format!("{}/v1.0/graph-mail-catch-up", server.uri()));
+    Mock::given(method("GET"))
+        .and(path("/v1.0/graph-mail-continuation"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(stale).set_delay(SLOW))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1.0/graph-mail-catch-up"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [],
+            "@odata.deltaLink": format!("{}/v1.0/graph-mail-catch-up", server.uri()),
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1.0/me/messages/AAMkAGMSG1%3D/move"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(fixture(include_str!("../../../test-fixtures/outlook/message-full.json"))))
+        .mount(&server)
+        .await;
+    mount_graph(&server).await;
+
+    let client = MailClient::new(GraphClient::with_base_url(Arc::new(StubTokens), format!("{}/v1.0", server.uri())));
+    let config = GraphMailSessionConfig {
+        account_id: account_id.clone(),
+        zone: None,
+        poll_interval: Duration::from_secs(60 * 60),
+        mention_addresses: Vec::new(),
+        mention_names: Vec::new(),
+    };
+    let (background, command_rx) = async_channel::unbounded();
+    let (interactive, interactive_rx) = async_channel::unbounded();
+    let commands = CommandSender::new(background, interactive);
+    let (events, event_rx) = async_channel::unbounded();
+    let (_offline_tx, offline_rx) = tokio::sync::watch::channel(false);
+    let session = tokio::spawn(run_graph_mail_session(config, client, command_rx, interactive_rx, events, offline_rx));
+    while !matches!(next_event(&event_rx).await, AccountEvent::ConnectionStateChanged(ConnectionState::Idle)) {}
+
+    let cache = Cache::open(&account_id).unwrap();
+    let inbox: MailboxId = graph_mailbox_id(&account_id, INBOX);
+    let is_report = |m: &lookout_core::EmailSummary| m.message_id.as_deref() == Some("<report-1@contoso.com>");
+    let uid = cache.load_messages(&inbox).unwrap().iter().find(|m| is_report(m)).unwrap().uid;
+
+    commands.send(AccountCommand::SyncMailbox(inbox.clone())).await.unwrap();
+    while !matches!(next_event(&event_rx).await, AccountEvent::MailboxSyncStarted { .. }) {}
+    let started = std::time::Instant::now();
+    commands
+        .send(AccountCommand::MoveMessages {
+            mailbox: inbox.clone(),
+            uids: vec![uid],
+            role: lookout_core::MailboxRole::Trash,
+        })
+        .await
+        .unwrap();
+    loop {
+        match next_event(&event_rx).await {
+            AccountEvent::MessageMoved { .. } => break,
+            AccountEvent::MoveFailed { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+    assert!(started.elapsed() < SLOW, "the delete waited for the sync: {:?}", started.elapsed());
+
+    // Nothing shown from here on may include it again.
+    loop {
+        match next_event(&event_rx).await {
+            AccountEvent::MessagesUpdated { mailbox, messages } if mailbox == inbox => assert!(!messages.iter().any(is_report), "the message came back"),
+            AccountEvent::ConnectionStateChanged(ConnectionState::Idle) => break,
+            _ => {}
+        }
+    }
+    assert!(started.elapsed() >= SLOW, "the slow page was still read");
+    let left = cache.load_messages(&inbox).unwrap();
+    assert_eq!(left.len(), 2, "the other messages stay");
+    assert!(!left.iter().any(is_report));
+    let requests = server.received_requests().await.unwrap();
+    assert!(requests.iter().any(|r| r.url.path() == "/v1.0/graph-mail-catch-up"), "the sync caught up after the delete");
+
+    commands.send(AccountCommand::Shutdown).await.unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(5), session).await;
     let _ = remove_account_cache(&account_id);
 }

@@ -1059,7 +1059,7 @@ struct AutosaveCtx {
     /// `Message-ID` to search by). Every later save purges by
     /// `draft_message_id` instead.
     replace_uid: Rc<RefCell<Option<(MailboxId, Uid)>>>,
-    cmd_tx: async_channel::Sender<AccountCommand>,
+    cmd_tx: lookout_mail::session::CommandSender,
     /// The account's selectable identities (default first) and the From
     /// dropdown that selects among them. Shared with the send handler, so
     /// whatever the dropdown shows is exactly what drafts and sends use.
@@ -1786,7 +1786,7 @@ pub fn build_compose_view(
     // reply/forward), resolved by the caller from `AppConfig::signature_defaults`.
     // Appended to the end of the body when the composer opens.
     default_signature: Option<Signature>,
-    cmd_tx: async_channel::Sender<AccountCommand>,
+    cmd_tx: lookout_mail::session::CommandSender,
     prefill: ComposePrefill,
     on_done: Rc<dyn Fn()>,
     rich_text_default: bool,
@@ -3904,7 +3904,7 @@ mod tests {
             Rc::new(Vec::new),
             None,
             None,
-            cmd_tx,
+            lookout_mail::session::CommandSender::new(cmd_tx.clone(), cmd_tx),
             ComposePrefill::default(),
             on_done,
             true,
@@ -4038,7 +4038,7 @@ mod tests {
             Rc::new(Vec::new),
             None,
             None,
-            cmd_tx,
+            lookout_mail::session::CommandSender::new(cmd_tx.clone(), cmd_tx),
             ComposePrefill::default(),
             on_done,
             true,

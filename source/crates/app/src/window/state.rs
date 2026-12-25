@@ -38,14 +38,15 @@ use super::*;
 /// `pub(crate)` because `contacts_view` reads `cmd_tx`/`email`/`display_name`
 /// (and `address_cache`) off the account handles.
 pub(crate) struct AccountHandle {
-    /// The session's *background* command channel - syncs, moves, searches,
-    /// flag changes, refreshes. FIFO with every other background command;
-    /// drained only after the interactive channel (see `interactive_cmd_tx`).
-    pub(crate) cmd_tx: async_channel::Sender<AccountCommand>,
-    /// The session's *interactive* command channel: user-facing fetches
-    /// (`FetchBody`, `FetchAttachment`, `FetchRawMessage`) that must never
-    /// queue behind background work - the session drains this channel ahead
-    /// of `cmd_tx` and yields background work (STATUS drains, prefetch
+    /// Sends any command to the session. It puts the user's own actions on
+    /// the interactive channel, where they interrupt a running sync, and
+    /// background work on the background one - see `CommandSender`.
+    pub(crate) cmd_tx: lookout_mail::session::CommandSender,
+    /// The session's *interactive* command channel on its own, for user-facing
+    /// fetches (`FetchBody`, `FetchAttachment`, `FetchRawMessage`). Like the
+    /// actions `cmd_tx` routes here, they must never queue behind background
+    /// work - the session drains this channel ahead
+    /// of the background one and yields background work (STATUS drains, prefetch
     /// batches, the inline new-email body fetch) when it's non-empty, so an
     /// open-message click is answered as fast as the one in-flight IMAP
     /// round trip allows.
@@ -1058,7 +1059,7 @@ pub(crate) struct ForwardBatch {
     pub(crate) prefill: crate::compose::ComposePrefill,
     /// The composer's send channel (the message's account), captured at
     /// launch so the composer opens even if the selection has moved on.
-    pub(crate) cmd_tx: async_channel::Sender<AccountCommand>,
+    pub(crate) cmd_tx: lookout_mail::session::CommandSender,
     pub(crate) title: String,
     pub(crate) account_id: Option<AccountId>,
     pub(crate) signature_kind: Option<crate::config_view::SignatureDefault>,
@@ -1173,7 +1174,7 @@ pub(crate) struct PendingForwardRaw {
     pub(crate) mailbox: MailboxId,
     pub(crate) uid: Uid,
     pub(crate) summary: EmailSummary,
-    pub(crate) cmd_tx: async_channel::Sender<AccountCommand>,
+    pub(crate) cmd_tx: lookout_mail::session::CommandSender,
     pub(crate) account_id: Option<AccountId>,
 }
 

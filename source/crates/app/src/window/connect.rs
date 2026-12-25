@@ -331,16 +331,16 @@ pub(crate) fn connect_account(
     // Commands stay unbounded (sent via `send_blocking` from the main thread);
     // events are bounded so the drain coalesces a batch and stalls the session
     // under a flood instead of queueing unboundedly - see `EVENT_CHANNEL_CAPACITY`.
-    // Two command channels: user-facing fetches (`FetchBody`/`FetchAttachment`/
-    // `FetchRawMessage`) ride the interactive one, which the session drains
-    // ahead of the background one - see `AccountHandle::interactive_cmd_tx`.
+    // Two command channels: the user's own actions and fetches ride the
+    // interactive one, which the session drains ahead of the background one
+    // and which interrupts a running sync - see `CommandSender`.
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
     let (interactive_cmd_tx, interactive_cmd_rx) = async_channel::unbounded();
     let (evt_tx, evt_rx) = async_channel::bounded(EVENT_CHANNEL_CAPACITY);
     state.borrow_mut().accounts.insert(
         account_id.clone(),
         AccountHandle {
-            cmd_tx,
+            cmd_tx: lookout_mail::session::CommandSender::new(cmd_tx, interactive_cmd_tx.clone()),
             interactive_cmd_tx,
             email: config.email.clone(),
             display_name,
@@ -848,6 +848,13 @@ pub(crate) fn spawn_account_event_loop(
                         // next `MessagesUpdated`, handled above.
                         AccountEvent::MailboxSyncStarted { mailbox } => {
                             set_mailbox_syncing(&state, &mailbox, true);
+                        }
+                        // Clearing the pending entry matters more than the
+                        // spinner: while it's set, `request_mailbox_sync`
+                        // treats the folder as already being synced and
+                        // opening it again would never load it.
+                        AccountEvent::MailboxSyncAbandoned { mailbox } => {
+                            set_mailbox_syncing(&state, &mailbox, false);
                         }
                         // The background body prefetch is otherwise silent (it
                         // only warms the body cache, never touches the message
@@ -1656,16 +1663,16 @@ pub(crate) fn connect_other_account(
     // Commands stay unbounded (sent via `send_blocking` from the main thread);
     // events are bounded so the drain coalesces a batch and stalls the session
     // under a flood instead of queueing unboundedly - see `EVENT_CHANNEL_CAPACITY`.
-    // Two command channels: user-facing fetches (`FetchBody`/`FetchAttachment`/
-    // `FetchRawMessage`) ride the interactive one, which the session drains
-    // ahead of the background one - see `AccountHandle::interactive_cmd_tx`.
+    // Two command channels: the user's own actions and fetches ride the
+    // interactive one, which the session drains ahead of the background one
+    // and which interrupts a running sync - see `CommandSender`.
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
     let (interactive_cmd_tx, interactive_cmd_rx) = async_channel::unbounded();
     let (evt_tx, evt_rx) = async_channel::bounded(EVENT_CHANNEL_CAPACITY);
     state.borrow_mut().accounts.insert(
         account_id.clone(),
         AccountHandle {
-            cmd_tx,
+            cmd_tx: lookout_mail::session::CommandSender::new(cmd_tx, interactive_cmd_tx.clone()),
             interactive_cmd_tx,
             email: config.email.clone(),
             display_name,

@@ -8,7 +8,6 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::glib;
 use lookout_core::{AccountId, CalendarEvent, ContactsProvider, EmailAddress, EmailSummary};
-use lookout_mail::session::AccountCommand;
 
 use crate::contacts_view::{merge_contact_suggestions, SnapshotContactsProvider};
 use crate::worker::Worker;
@@ -245,7 +244,7 @@ pub(crate) fn show_composer_in_reading_pane(
     worker: &Rc<Worker>,
     reading_stack: &gtk::Stack,
     title: &str,
-    cmd_tx: async_channel::Sender<AccountCommand>,
+    cmd_tx: lookout_mail::session::CommandSender,
     prefill: crate::compose::ComposePrefill,
     rich_text_default: bool,
     account_id: Option<AccountId>,
@@ -280,7 +279,7 @@ pub(crate) fn show_composer_in_reading_pane_full(
     worker: &Rc<Worker>,
     reading_stack: &gtk::Stack,
     title: &str,
-    cmd_tx: async_channel::Sender<AccountCommand>,
+    cmd_tx: lookout_mail::session::CommandSender,
     prefill: crate::compose::ComposePrefill,
     rich_text_default: bool,
     account_id: Option<AccountId>,

@@ -36,9 +36,11 @@
 //! (`\Flagged` is a follow-up flag on IMAP but Graph has no separate Pin), and
 //! `MoveMailbox` has no Graph counterpart.
 
+use std::collections::{HashMap, HashSet};
 /// Copyright (C) <2026>  <Gavin Graham & Contributors>
 /// Software released under the GPL3 license
-use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -187,6 +189,8 @@ pub async fn run_graph_mail_session(
         next_outbox_due: None,
         next_snooze_wake: None,
         poll_sweep: 0,
+        interactive: interactive_commands.clone(),
+        held: None,
     };
 
     // Fast first paint - cached folders, the open folder's messages, the
@@ -223,16 +227,7 @@ pub async fn run_graph_mail_session(
             // first, so a click is answered ahead of background work, and both
             // ahead of the outbox drain, so a cancel queued before a row comes
             // due wins.
-            while let Ok(command) = interactive_commands.try_recv() {
-                if !session.handle_command(command).await {
-                    shutdown = true;
-                    break;
-                }
-            }
-            if shutdown {
-                break;
-            }
-            while let Ok(command) = commands.try_recv() {
+            while let Some(command) = session.next_interactive().or_else(|| commands.try_recv().ok()) {
                 if !session.handle_command(command).await {
                     shutdown = true;
                     break;
@@ -248,6 +243,11 @@ pub async fn run_graph_mail_session(
                 break;
             }
             session.service_due().await;
+            // Its Sent sync may have set a command aside; run it now rather
+            // than after the wait below.
+            if session.held.is_some() {
+                continue;
+            }
 
             let sleep = session.next_sleep();
             let mut go_offline = false;
@@ -332,9 +332,92 @@ struct GraphMailSession {
     next_snooze_wake: Option<DateTime<Utc>>,
     /// Rotates which non-open folder the next poll syncs.
     poll_sweep: usize,
+    /// The interactive channel, so a sync can answer the user's actions while
+    /// its own request is still in flight (see `read_delta`).
+    interactive: async_channel::Receiver<AccountCommand>,
+    /// A command taken off `interactive` during a sync that has to wait for
+    /// the sync to finish. It is older than anything still in the channel, and
+    /// nothing more is taken off while it waits.
+    held: Option<AccountCommand>,
+}
+
+/// What `GraphMailSession::read_delta` returns: the delta, and whether the
+/// user changed something while it was being read.
+type DeltaRead<'a> = Pin<Box<dyn Future<Output = (Result<MessageSummaryDelta, GraphError>, bool)> + Send + 'a>>;
+
+/// Whether `command` can run while a folder's delta is being read. Folder
+/// switches and folder edits start syncs or change the folder list themselves,
+/// so they wait for the read to finish.
+fn runs_during_sync(command: &AccountCommand) -> bool {
+    command.is_user_action()
+        && !matches!(
+            command,
+            AccountCommand::SyncMailbox(_)
+                | AccountCommand::CreateMailbox { .. }
+                | AccountCommand::RenameMailbox { .. }
+                | AccountCommand::MoveMailbox { .. }
+                | AccountCommand::DeleteMailbox { .. }
+        )
+}
+
+/// Whether `command` only reads, leaving a delta read in progress valid.
+fn is_read_only(command: &AccountCommand) -> bool {
+    matches!(
+        command,
+        AccountCommand::FetchBody { .. } | AccountCommand::FetchAttachment { .. } | AccountCommand::FetchRawMessage { .. }
+    )
 }
 
 impl GraphMailSession {
+    // --- The user's actions ------------------------------------------------------
+
+    /// The next command the user is waiting on, if any.
+    fn next_interactive(&mut self) -> Option<AccountCommand> {
+        self.held.take().or_else(|| self.interactive.try_recv().ok())
+    }
+
+    /// Runs everything the user is waiting on, between two background steps.
+    async fn yield_to_user(&mut self) {
+        while let Some(command) = self.next_interactive() {
+            // Left for the main loop, which knows how to stop.
+            if matches!(command, AccountCommand::Shutdown) {
+                self.held = Some(command);
+                return;
+            }
+            self.handle_command(command).await;
+        }
+    }
+
+    /// Reads one step of a folder's messages delta, running the user's actions
+    /// as they arrive instead of making them wait for it: the first read of a
+    /// large folder is many pages, and Graph requests are independent of each
+    /// other. The flag says whether any of those actions changed something, in
+    /// which case the delta may describe the time before it.
+    ///
+    /// Boxed because handling a command can, in general, start a sync of its
+    /// own. The commands let through here don't (see `runs_during_sync`).
+    fn read_delta<'a>(&'a mut self, folder_id: &'a str, cursor: Option<&'a str>) -> DeltaRead<'a> {
+        Box::pin(async move {
+            let client = self.client.clone();
+            let interactive = self.interactive.clone();
+            let mut read = std::pin::pin!(client.folder_messages_delta(folder_id, cursor, self.zone));
+            let mut changed = false;
+            loop {
+                let command = tokio::select! {
+                    biased;
+                    delta = &mut read => return (delta, changed),
+                    Ok(command) = interactive.recv(), if self.held.is_none() => command,
+                };
+                if !runs_during_sync(&command) {
+                    self.held = Some(command);
+                    continue;
+                }
+                changed |= !is_read_only(&command);
+                self.handle_command(command).await;
+            }
+        })
+    }
+
     // --- Startup -----------------------------------------------------------------
 
     /// Replays the cache before the first network call, so a launch paints the
@@ -653,12 +736,15 @@ impl GraphMailSession {
             .map(|messages| messages.iter().map(|m| m.uid).collect());
 
         let mut cursor = self.folder_cursors.get(mailbox).cloned();
-        // Captured before the read, so a local property write made while the
-        // delta is in flight keeps its `updated_at` guard (item 5.7.4 rule 2).
-        let taken_at = Utc::now();
-        let mut delta = loop {
-            match self.client.folder_messages_delta(&folder_id, cursor.as_deref(), self.zone).await {
-                Ok(delta) => break delta,
+        let mut changed = false;
+        let mut stored: Option<HashMap<Uid, EmailSummary>> = None;
+        loop {
+            // Captured before the read, so a local property write made while the
+            // delta is in flight keeps its `updated_at` guard (item 5.7.4 rule 2).
+            let taken_at = Utc::now();
+            let (delta, acted) = self.read_delta(&folder_id, cursor.as_deref()).await;
+            let mut delta = match delta {
+                Ok(delta) => delta,
                 Err(e) if e.is_delta_reset() && cursor.is_some() => {
                     tracing::info!(%mailbox, "graph mail: an expired message delta cursor, resyncing the folder");
                     self.folder_cursors.remove(mailbox);
@@ -673,6 +759,13 @@ impl GraphMailSession {
                         tracing::warn!(%mailbox, "couldn't clear the expired Graph delta cursor: {clear_error}");
                     }
                     cursor = None;
+                    continue;
+                }
+                // Only the catch-up read failed: what the first one stored is
+                // still worth showing, and the next poll catches up.
+                Err(e) if stored.is_some() => {
+                    tracing::warn!(%mailbox, "graph mail: catching up after a user action failed: {e}");
+                    break;
                 }
                 Err(e) => {
                     tracing::warn!(%mailbox, "graph mail: folder sync failed: {e}");
@@ -685,39 +778,50 @@ impl GraphMailSession {
                         .await;
                     return false;
                 }
+            };
+            if acted {
+                self.drop_departed(mailbox, before.as_deref().unwrap_or_default(), &mut delta).await;
             }
-        };
-        let next_cursor = delta.delta_link.take();
+            let next_cursor = delta.delta_link.take();
 
-        // A read that started from no cursor is the folder's whole current
-        // set (a first sync, or a 410 reset), so stale cached rows must go
-        // too; an incremental page only reports changes.
-        let full = cursor.is_none();
-        let changed = full || !delta.upserts.is_empty() || !delta.removals.is_empty();
-        let stored = self.store_delta(mailbox, delta, taken_at, full).await;
-        // Advance the cursor only after the page it describes has actually
-        // been stored (item 5.7.8): persisting it before a failed cache write
-        // would skip those changes on the next poll.
-        if stored.is_some() {
-            if let Some(link) = next_cursor {
-                self.folder_cursors.insert(mailbox.clone(), link.clone());
-                if let Some(Err(e)) = cache_op(&self.cache, {
-                    let mailbox = mailbox.clone();
-                    move |cache| cache.set_graph_folder_cursor(&mailbox, &link)
-                })
-                .await
-                {
-                    tracing::warn!(%mailbox, "couldn't persist the Graph delta cursor: {e}");
-                }
+            // A read that started from no cursor is the folder's whole current
+            // set (a first sync, or a 410 reset), so stale cached rows must go
+            // too; an incremental page only reports changes.
+            let full = cursor.is_none();
+            changed |= full || !delta.upserts.is_empty() || !delta.removals.is_empty();
+            let Some(rows) = self.store_delta(mailbox, delta, taken_at, full).await else { break };
+            stored.get_or_insert_default().extend(rows.into_iter().map(|message| (message.uid, message)));
+            // Advance the cursor only after the page it describes has actually
+            // been stored (item 5.7.8): persisting it before a failed cache write
+            // would skip those changes on the next poll.
+            let Some(link) = next_cursor else { break };
+            self.folder_cursors.insert(mailbox.clone(), link.clone());
+            if let Some(Err(e)) = cache_op(&self.cache, {
+                let mailbox = mailbox.clone();
+                let link = link.clone();
+                move |cache| cache.set_graph_folder_cursor(&mailbox, &link)
+            })
+            .await
+            {
+                tracing::warn!(%mailbox, "couldn't persist the Graph delta cursor: {e}");
             }
+            // The user changed something while this was being read, so parts of
+            // it may be out of date (a message just marked read coming back
+            // unread). Catch up before showing it.
+            if !acted {
+                break;
+            }
+            cursor = Some(link);
         }
         if announce || (self.current.as_ref() == Some(mailbox) && changed) {
             self.emit_mailbox(mailbox, true).await;
         }
 
         if let Some(before) = baseline {
-            if let Some(new) = stored.map(|stored| stored.into_iter().filter(|message| !before.contains(&message.uid)).collect::<Vec<EmailSummary>>()) {
+            if let Some(new) = stored.map(|stored| stored.into_values().filter(|message| !before.contains(&message.uid)).collect::<Vec<EmailSummary>>()) {
                 if !new.is_empty() {
+                    let mut new = new;
+                    new.sort_by_key(|message| message.uid);
                     let unread: Vec<EmailSummary> = new.iter().filter(|message| message.is_unread()).cloned().collect();
                     if !unread.is_empty() {
                         let _ = self
@@ -739,6 +843,20 @@ impl GraphMailSession {
             }
         }
         true
+    }
+
+    /// Takes out of `delta` the messages the user moved or deleted from
+    /// `mailbox` while it was being read, so storing it doesn't bring them
+    /// back. `before` is what the folder held when the read started.
+    async fn drop_departed(&self, mailbox: &MailboxId, before: &[EmailSummary], delta: &mut MessageSummaryDelta) {
+        let uids: Vec<Uid> = before.iter().map(|message| message.uid).collect();
+        let still_there: HashSet<Uid> = self.summaries(mailbox, &uids).await.into_iter().map(|message| message.uid).collect();
+        let departed: Vec<Uid> = uids.into_iter().filter(|uid| !still_there.contains(uid)).collect();
+        if departed.is_empty() {
+            return;
+        }
+        let graph_ids: HashSet<String> = self.graph_ids(&departed).await.into_values().collect();
+        delta.upserts.retain(|message| !graph_ids.contains(&message.graph_id));
     }
 
     /// Writes one folder delta into the cache and returns the upserted rows.
@@ -917,6 +1035,7 @@ impl GraphMailSession {
         }
         for mailbox in &polled {
             self.sync_mailbox(mailbox, false).await;
+            self.yield_to_user().await;
         }
         self.poll_background_folder(&polled).await;
     }

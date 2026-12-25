@@ -717,7 +717,7 @@ pub(crate) fn open_mailto_unsubscribe(
     worker: &Rc<Worker>,
     reading_stack: &gtk::Stack,
     address: String,
-    cmd_tx: async_channel::Sender<AccountCommand>,
+    cmd_tx: lookout_mail::session::CommandSender,
     account_id: Option<AccountId>,
 ) {
     let prefill = crate::compose::ComposePrefill {

@@ -165,6 +165,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                     AccountEvent::MessagesUpdated { .. } => {}
                     AccountEvent::PreviewsFetched { .. } => {}
+                    AccountEvent::MailboxSyncAbandoned { mailbox } => println!("sync abandoned: {mailbox}"),
                     AccountEvent::MailboxSyncStarted { .. } => {}
                     AccountEvent::PrefetchStarted { .. } | AccountEvent::PrefetchFinished { .. } => {}
                     AccountEvent::NewMessages { .. } => {}

@@ -221,7 +221,7 @@ struct RunContext {
     owner: Vec<EmailAddress>,
     account_email: String,
     categories: crate::categories::CategorySet,
-    cmd_tx: async_channel::Sender<AccountCommand>,
+    cmd_tx: lookout_mail::session::CommandSender,
     interactive_cmd_tx: async_channel::Sender<AccountCommand>,
 }
 

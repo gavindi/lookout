@@ -27,7 +27,7 @@ pub(crate) fn invite_identity(
     state: &Rc<RefCell<UiState>>,
     calendar_state: &Rc<RefCell<CalendarUiState>>,
     calendar_id: &CalendarId,
-) -> Option<(crate::calendar_invites::OrganizerIdentity, async_channel::Sender<AccountCommand>)> {
+) -> Option<(crate::calendar_invites::OrganizerIdentity, lookout_mail::session::CommandSender)> {
     let (account_id, display_name) = calendar_state.borrow().accounts.iter().find_map(|(id, handle)| {
         handle
             .calendars
@@ -85,7 +85,7 @@ pub(crate) fn prompt_invite(window: &adw::ApplicationWindow, heading: &str, body
 /// organizer's own address is dropped silently (that's an event with only the
 /// organizer on its attendee list, not a failure).
 pub(crate) fn send_invite(
-    cmd_tx: &async_channel::Sender<AccountCommand>,
+    cmd_tx: &lookout_mail::session::CommandSender,
     identity: &crate::calendar_invites::OrganizerIdentity,
     event: &CalendarEvent,
     kind: crate::calendar_invites::InviteKind,
@@ -294,7 +294,7 @@ pub(crate) fn respond_to_imip_invitation(
     invitation: &lookout_core::ImipInvitation,
     from_email: &str,
     display_name: Option<&str>,
-    cmd_tx: &async_channel::Sender<AccountCommand>,
+    cmd_tx: &lookout_mail::session::CommandSender,
     status: AttendeeStatus,
     send_response: bool,
     comment: Option<&str>,
@@ -392,7 +392,7 @@ pub(crate) struct ImipReplyContext {
     pub(crate) invitation: lookout_core::ImipInvitation,
     pub(crate) from_email: String,
     pub(crate) display_name: String,
-    pub(crate) cmd_tx: async_channel::Sender<AccountCommand>,
+    pub(crate) cmd_tx: lookout_mail::session::CommandSender,
     pub(crate) account_id: AccountId,
     pub(crate) mailbox: MailboxId,
     pub(crate) uid: Uid,
@@ -804,7 +804,7 @@ pub(crate) fn show_forward_meeting_dialog(
     parent: &gtk::Widget,
     toast_overlay: &adw::ToastOverlay,
     identity: &crate::calendar_invites::OrganizerIdentity,
-    cmd_tx: &async_channel::Sender<AccountCommand>,
+    cmd_tx: &lookout_mail::session::CommandSender,
     event: &CalendarEvent,
 ) {
     let to_field = crate::recipient_entry::RecipientEntry::new("To");

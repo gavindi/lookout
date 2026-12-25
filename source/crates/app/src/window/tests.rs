@@ -802,7 +802,7 @@ fn test_state(accounts: Vec<(AccountId, Vec<Mailbox>)>) -> Rc<RefCell<UiState>> 
             (
                 id.clone(),
                 AccountHandle {
-                    cmd_tx,
+                    cmd_tx: lookout_mail::session::CommandSender::new(cmd_tx, interactive_cmd_tx.clone()),
                     interactive_cmd_tx,
                     email: "a@b.c".into(),
                     display_name: String::new(),
@@ -1002,6 +1002,11 @@ fn request_mailbox_sync_dedupes_until_answered_or_reconnected() {
     state.borrow_mut().syncing.remove(&inbox);
     assert!(request_mailbox_sync(&state, &account_id, &inbox));
 
+    // So does `MailboxSyncAbandoned`, for a sync the user interrupted by
+    // moving on to another folder: coming back must sync it.
+    set_mailbox_syncing(&state, &inbox, false);
+    assert!(request_mailbox_sync(&state, &account_id, &inbox));
+
     // A reconnect (fresh folders) also clears it, so a request that died
     // with a dropped connection can't suppress the next one.
     state.borrow_mut().syncing.insert(inbox.clone());
@@ -1015,7 +1020,7 @@ fn work_offline_refuses_mail_sync_requests_without_marking_spinners() {
     let inbox = MailboxId("acc:INBOX".into());
     let state = test_state(vec![(account_id.clone(), vec![test_mailbox(&account_id, "INBOX", 1)])]);
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    state.borrow_mut().accounts.get_mut(&account_id).unwrap().cmd_tx = cmd_tx;
+    state.borrow_mut().accounts.get_mut(&account_id).unwrap().cmd_tx = lookout_mail::session::CommandSender::new(cmd_tx.clone(), cmd_tx);
     state.borrow_mut().work_offline = true;
 
     assert!(!request_mailbox_sync(&state, &account_id, &inbox), "no request is sent offline");
@@ -2029,7 +2034,7 @@ fn folder_drop_moves_payload_messages_to_the_target_folder() {
     let acc = AccountId("acc".into());
     let state = test_state(vec![(acc.clone(), vec![test_mailbox(&acc, "INBOX", 3), test_mailbox(&acc, "Archive", 0)])]);
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = cmd_tx;
+    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = lookout_mail::session::CommandSender::new(cmd_tx.clone(), cmd_tx);
 
     // Two messages from the target's account, one from a different one.
     let payload = serde_json::to_vec(&vec![("acc:INBOX".to_string(), 7u32), ("acc:INBOX".to_string(), 9u32), ("other:INBOX".to_string(), 1u32)]).unwrap();
@@ -2098,7 +2103,7 @@ fn folder_drop_groups_by_source_mailbox_and_skips_the_target() {
         vec![test_mailbox(&acc, "INBOX", 3), test_mailbox(&acc, "Sent", 0), test_mailbox(&acc, "Archive", 0)],
     )]);
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = cmd_tx;
+    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = lookout_mail::session::CommandSender::new(cmd_tx.clone(), cmd_tx);
 
     let payload = serde_json::to_vec(&vec![
         ("acc:INBOX".to_string(), 7u32),
@@ -2145,7 +2150,7 @@ fn folder_drop_hides_the_dragged_rows_before_the_move() {
     let acc = AccountId("acc".into());
     let state = test_state(vec![(acc.clone(), vec![test_mailbox(&acc, "INBOX", 2), test_mailbox(&acc, "Archive", 0)])]);
     let (cmd_tx, _cmd_rx) = async_channel::unbounded();
-    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = cmd_tx;
+    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = lookout_mail::session::CommandSender::new(cmd_tx.clone(), cmd_tx);
 
     let message_list = MessageListModel::build();
     message_list.repopulate(
@@ -2181,7 +2186,7 @@ fn tag_drop_stores_the_keyword_on_payload_messages() {
     let acc = AccountId("acc".into());
     let state = test_state(vec![(acc.clone(), vec![test_mailbox(&acc, "INBOX", 3)])]);
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = cmd_tx;
+    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = lookout_mail::session::CommandSender::new(cmd_tx.clone(), cmd_tx);
 
     let payload = serde_json::to_vec(&vec![("acc:INBOX".to_string(), 7u32)]).unwrap();
     let value = glib::Value::from(glib::Bytes::from(payload.as_slice()));
@@ -2205,7 +2210,7 @@ fn undo_last_replays_the_inverse_to_the_owning_account() {
     let acc = AccountId("acc".into());
     let state = test_state(vec![(acc.clone(), vec![test_mailbox(&acc, "INBOX", 1)])]);
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = cmd_tx;
+    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = lookout_mail::session::CommandSender::new(cmd_tx.clone(), cmd_tx);
 
     record_undo(
         &state,
@@ -2238,7 +2243,7 @@ fn undo_snooze_routes_unsnooze_to_the_owning_account() {
     let acc = AccountId("acc".into());
     let state = test_state(vec![(acc.clone(), vec![test_mailbox(&acc, "INBOX", 1)])]);
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = cmd_tx;
+    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = lookout_mail::session::CommandSender::new(cmd_tx.clone(), cmd_tx);
 
     record_undo(
         &state,
@@ -2264,7 +2269,7 @@ fn set_follow_up_shows_sends_and_undoes_per_previous_state() {
     let mailbox = MailboxId("acc:INBOX".into());
     let state = test_state(vec![(acc.clone(), vec![test_mailbox(&acc, "INBOX", 1)])]);
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = cmd_tx;
+    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = lookout_mail::session::CommandSender::new(cmd_tx.clone(), cmd_tx);
     let plain = summary(Uid(1), "acc:INBOX", 2026, 8, 1, 9);
     let mut done = summary(Uid(2), "acc:INBOX", 2026, 8, 1, 10);
     done.keywords.extend(lookout_core::follow_up_keywords(&crate::follow_up::completed()));
@@ -2309,7 +2314,7 @@ fn set_importance_shows_sends_and_undoes_per_previous_state() {
     let acc = AccountId("acc".into());
     let state = test_state(vec![(acc.clone(), vec![test_mailbox(&acc, "INBOX", 1)])]);
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = cmd_tx;
+    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = lookout_mail::session::CommandSender::new(cmd_tx.clone(), cmd_tx);
     let mut high = summary(Uid(1), "acc:INBOX", 2026, 8, 1, 9);
     high.importance = lookout_core::Importance::High;
     let plain = summary(Uid(2), "acc:INBOX", 2026, 8, 1, 10);
@@ -2354,7 +2359,7 @@ fn set_focused_shows_sends_and_undoes_per_previous_state() {
     let acc = AccountId("acc".into());
     let state = test_state(vec![(acc.clone(), vec![test_mailbox(&acc, "INBOX", 1)])]);
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = cmd_tx;
+    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = lookout_mail::session::CommandSender::new(cmd_tx.clone(), cmd_tx);
     let mut other = summary(Uid(1), "acc:INBOX", 2026, 8, 1, 9);
     other.inference_classification = lookout_core::InferenceClassification::Other;
     let focused = summary(Uid(2), "acc:INBOX", 2026, 8, 1, 10);
@@ -2477,7 +2482,7 @@ fn stop_moving_without_graph_still_clears_the_local_override() {
     let acc = AccountId("acc".into());
     let state = test_state(vec![(acc.clone(), vec![test_mailbox(&acc, "INBOX", 1)])]);
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = cmd_tx;
+    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = lookout_mail::session::CommandSender::new(cmd_tx.clone(), cmd_tx);
     let mut message = summary(Uid(1), "acc:INBOX", 2026, 8, 1, 9);
     message.from = vec![EmailAddress::new("Ada@Example.com")];
 
@@ -2500,7 +2505,7 @@ fn always_move_without_graph_still_sends_a_sender_scoped_command() {
     let acc = AccountId("acc".into());
     let state = test_state(vec![(acc.clone(), vec![test_mailbox(&acc, "INBOX", 1)])]);
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = cmd_tx;
+    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = lookout_mail::session::CommandSender::new(cmd_tx.clone(), cmd_tx);
     let mut message = summary(Uid(1), "acc:INBOX", 2026, 8, 1, 9);
     message.from = vec![EmailAddress::new("ada@example.com")];
     let message_list = MessageListModel::build();
@@ -2798,7 +2803,7 @@ fn categorize_touches_only_the_messages_it_changes() {
     let acc = AccountId("acc".into());
     let state = test_state(vec![(acc.clone(), vec![test_mailbox(&acc, "INBOX", 1)])]);
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = cmd_tx;
+    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = lookout_mail::session::CommandSender::new(cmd_tx.clone(), cmd_tx);
     let keyword = lookout_core::tag_keyword("work");
     let mut tagged = summary(Uid(1), "acc:INBOX", 2026, 8, 1, 9);
     tagged.keywords.insert(keyword.clone());
@@ -2832,7 +2837,7 @@ fn copy_to_folder_records_recent_folder_and_undoes_by_revert_copy() {
     let acc = AccountId("acc".into());
     let state = test_state(vec![(acc.clone(), vec![test_mailbox(&acc, "INBOX", 1), test_mailbox(&acc, "Projects", 0)])]);
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = cmd_tx;
+    state.borrow_mut().accounts.get_mut(&acc).unwrap().cmd_tx = lookout_mail::session::CommandSender::new(cmd_tx.clone(), cmd_tx);
     let projects = MailboxId("acc:Projects".into());
     let inbox_message = summary(Uid(4), "acc:INBOX", 2026, 8, 1, 9);
     let already_there = summary(Uid(9), "acc:Projects", 2026, 8, 1, 10);

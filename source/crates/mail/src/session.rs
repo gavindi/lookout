@@ -58,6 +58,16 @@ const COUNT_STATUS_BATCH: usize = 5;
 /// until a later sync reaches it.
 const PREVIEW_FETCH_LIMIT: usize = 50;
 
+/// How many messages each sync round trip covers. A user action waits for at
+/// most one of these requests, so they are sized to answer quickly: flag
+/// lines are tiny, envelopes with `BODYSTRUCTURE` run to a kilobyte or so,
+/// bodies and previews to many.
+const SYNC_FLAGS_CHUNK: u32 = 5000;
+const SYNC_ENVELOPE_CHUNK: usize = 500;
+const SYNC_BODY_CHUNK: usize = 5;
+const PREVIEW_FETCH_CHUNK: usize = 10;
+const PREFETCH_ENVELOPE_CHUNK: u32 = 200;
+
 /// How much of each message body to pull for its preview. `BODY.PEEK[]<0.N>`
 /// asks for a byte prefix, which needs no BODYSTRUCTURE round trip and no
 /// part-number guessing - `preview_from_raw` is built to tolerate the
@@ -808,6 +818,111 @@ pub enum AccountCommand {
     Shutdown,
 }
 
+impl AccountCommand {
+    /// Whether this is something the user just did to their mail and is
+    /// waiting on - opening, moving, deleting, flagging, switching folders -
+    /// as opposed to background work. User actions travel on the interactive
+    /// channel ([`CommandSender`] routes them), which interrupts a running
+    /// sync at its next round trip.
+    ///
+    /// Everything that touches a message or folder must be in the same class,
+    /// because only commands on the same channel keep their order: a move and
+    /// its undo, or opening a message and then deleting it. The match is
+    /// exhaustive so a new command has to be classified.
+    pub fn is_user_action(&self) -> bool {
+        match self {
+            Self::SyncMailbox(_)
+            | Self::FetchBody { .. }
+            | Self::FetchAttachment { .. }
+            | Self::FetchRawMessage { .. }
+            | Self::MoveMessage { .. }
+            | Self::MoveMessages { .. }
+            | Self::MoveMessagesTo { .. }
+            | Self::RevertMove { .. }
+            | Self::CopyMessagesTo { .. }
+            | Self::RevertCopy { .. }
+            | Self::EmptyMailbox { .. }
+            | Self::MarkMailboxRead { .. }
+            | Self::CreateMailbox { .. }
+            | Self::RenameMailbox { .. }
+            | Self::MoveMailbox { .. }
+            | Self::DeleteMailbox { .. }
+            | Self::SnoozeMessage { .. }
+            | Self::SnoozeMessages { .. }
+            | Self::UnsnoozeMessages { .. }
+            | Self::WakeSnoozed { .. }
+            | Self::StoreFlags { .. }
+            | Self::StoreFlagsMany { .. }
+            | Self::StoreKeywords { .. }
+            | Self::StoreKeywordsMany { .. }
+            | Self::SetJunk { .. }
+            | Self::SetFollowUp { .. }
+            | Self::SetImportance { .. }
+            | Self::SetFocused { .. }
+            | Self::ClearInferenceOverride { .. } => true,
+            // The outbox and draft commands stay together on the background
+            // channel: a cancel must not overtake the send it withdraws.
+            Self::Refresh
+            | Self::SendMessage { .. }
+            | Self::CancelOutbox { .. }
+            | Self::RescheduleOutbox { .. }
+            | Self::SaveDraft { .. }
+            | Self::DeleteDraft { .. }
+            | Self::Reconnect
+            | Self::SetPrefetchPolicy(_)
+            | Self::ApplyRemoteMailProperties { .. }
+            | Self::ApplyInferenceOverrides { .. }
+            | Self::ConfigureLocalFocus { .. }
+            | Self::PrefetchBodies
+            | Self::SearchMailbox { .. }
+            | Self::PutSieveScript { .. }
+            | Self::FetchSieveCapabilities
+            | Self::Shutdown => false,
+        }
+    }
+
+    /// Whether this only reads content for display. Such a request is
+    /// answered with a failure while offline rather than kept for later.
+    fn is_fetch(&self) -> bool {
+        matches!(
+            self,
+            Self::SyncMailbox(_) | Self::FetchBody { .. } | Self::FetchAttachment { .. } | Self::FetchRawMessage { .. }
+        )
+    }
+}
+
+/// The sending half of a mail session's two command channels. Each command
+/// goes to the interactive or the background channel according to
+/// [`AccountCommand::is_user_action`], so callers can't queue a user's action
+/// behind background work by picking the wrong sender.
+#[derive(Clone, Debug)]
+pub struct CommandSender {
+    background: async_channel::Sender<AccountCommand>,
+    interactive: async_channel::Sender<AccountCommand>,
+}
+
+impl CommandSender {
+    pub fn new(background: async_channel::Sender<AccountCommand>, interactive: async_channel::Sender<AccountCommand>) -> Self {
+        Self { background, interactive }
+    }
+
+    fn channel_for(&self, command: &AccountCommand) -> &async_channel::Sender<AccountCommand> {
+        if command.is_user_action() {
+            &self.interactive
+        } else {
+            &self.background
+        }
+    }
+
+    pub async fn send(&self, command: AccountCommand) -> std::result::Result<(), async_channel::SendError<AccountCommand>> {
+        self.channel_for(&command).send(command).await
+    }
+
+    pub fn send_blocking(&self, command: AccountCommand) -> std::result::Result<(), async_channel::SendError<AccountCommand>> {
+        self.channel_for(&command).send_blocking(command)
+    }
+}
+
 #[derive(Debug)]
 pub enum AccountEvent {
     ConnectionStateChanged(ConnectionState),
@@ -821,12 +936,19 @@ pub enum AccountEvent {
     /// `Refresh` command, an IDLE push, or a background move/flag/keyword/
     /// snooze/send/draft-save/STATUS-drain resync of the mailbox on screen.
     /// Paired with `mailbox`'s next `MessagesUpdated` as this event's
-    /// "finished" signal - there's no separate one, since `sync_mailbox`
-    /// always ends in exactly one `MessagesUpdated`. Not emitted by the
+    /// "finished" signal. A user action can interrupt the sync, in which case
+    /// it resumes (and emits this again) once the action is done, or ends in
+    /// `MailboxSyncAbandoned`. Not emitted by the
     /// `SyncMailbox` handler's cache-hit shortcut (`emit_cached_messages`),
     /// which answers from the cache without ever calling `sync_mailbox` - no
     /// real round trip happens there.
     MailboxSyncStarted {
+        mailbox: MailboxId,
+    },
+    /// An interrupted sync of `mailbox` won't be resumed on its own, because
+    /// the user is no longer looking at that folder. No `MessagesUpdated`
+    /// will answer the outstanding sync; opening the folder again syncs it.
+    MailboxSyncAbandoned {
         mailbox: MailboxId,
     },
     /// The background body prefetch (see `PrefetchState`) has just SELECTed
@@ -1370,7 +1492,8 @@ where
 /// a pending push from the dedicated IDLE connection (see
 /// `run_idle_supervisor`) holds anything, so background work (a STATUS
 /// drain, a prefetch batch) may take another round trip. Background work
-/// checks this before every round trip: a user command - or a real
+/// checks this before every round trip (a running `sync_mailbox` yields to the
+/// interactive channel only): a user command - or a real
 /// server-observed change reported by the IDLE connection - arriving
 /// mid-flight still has to wait out the one round trip already in hand (the
 /// connection is one-command-at-a-time, so an in-flight command can't be
@@ -1381,6 +1504,71 @@ fn no_work_pending(
     idle_notify: &async_channel::Receiver<MailboxId>,
 ) -> bool {
     commands.is_empty() && interactive_commands.is_empty() && idle_notify.is_empty()
+}
+
+/// How a `sync_mailbox` call ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncOutcome {
+    Complete,
+    /// A user action arrived and the sync stopped early to let it through.
+    /// The mailbox is in `SyncState::dirty` and what the sync had learned is
+    /// in `SyncState::interrupted`, ready for the next call to pick up.
+    Interrupted,
+}
+
+/// What an interrupted `sync_mailbox` leaves for the call that resumes it.
+/// Deliberately not written to the message cache: the cache is the baseline
+/// that decides which messages are new, so half a sync stored there would
+/// skip notifications and rules for some messages and replay them for others.
+#[derive(Debug)]
+struct InterruptedSync {
+    /// The sync wasn't a `CHANGEDSINCE` delta, so the resumed one mustn't be
+    /// either: the baseline modseq may already be past changes to messages
+    /// that only a full flag fetch would report.
+    full: bool,
+    /// The modseq a delta started from. The folder list's copy can move on
+    /// before the sync resumes (a STATUS after the interrupting action), and
+    /// a delta from there would miss what this one hadn't finished applying.
+    baseline: Option<u64>,
+    uidvalidity: UidValidity,
+    /// Envelopes fetched so far for messages the cache doesn't have.
+    envelopes: HashMap<Uid, EmailSummary>,
+    /// Synced messages whose bodies were still to be fetched ahead.
+    bodies: Vec<Uid>,
+}
+
+/// Which mailboxes still need a sync, for one connection.
+#[derive(Debug, Default)]
+struct SyncState {
+    /// Mailboxes whose message cache is known to be behind the server - see
+    /// where `connect_and_run` creates this.
+    dirty: HashSet<MailboxId>,
+    interrupted: HashMap<MailboxId, InterruptedSync>,
+}
+
+impl SyncState {
+    fn interrupt(&mut self, mailbox: &MailboxId, progress: InterruptedSync) -> SyncOutcome {
+        tracing::debug!(%mailbox, full = progress.full, fetched = progress.envelopes.len(), "mailbox sync interrupted by a user action");
+        self.dirty.insert(mailbox.clone());
+        self.interrupted.insert(mailbox.clone(), progress);
+        SyncOutcome::Interrupted
+    }
+}
+
+/// Splits the sequence numbers `first..=exists` into `FETCH` ranges of at most
+/// `size` messages, so a user action can get in between them. The last range
+/// is open-ended to include anything that has arrived since the `SELECT`.
+/// Sequence numbers stay valid from one range to the next because a server
+/// may not report an expunge while answering a `FETCH` (RFC 3501 §7.4.1).
+fn sequence_ranges(first: u32, exists: u32, size: u32) -> Vec<String> {
+    let mut ranges = Vec::new();
+    let mut from = first.max(1);
+    while exists.saturating_sub(from) >= size {
+        ranges.push(format!("{from}:{}", from + size - 1));
+        from += size;
+    }
+    ranges.push(format!("{from}:*"));
+    ranges
 }
 
 /// What to do with a mailbox the dedicated IDLE connection just reported as
@@ -1458,9 +1646,10 @@ fn take_mailbox_change(rx: &async_channel::Receiver<async_imap::types::Unsolicit
 ///
 /// `commands` is the *background* queue and `interactive_commands` the
 /// *interactive* one; see [`connect_and_run`] for how the session prioritizes
-/// the latter. The app crate routes user-facing fetches (`FetchBody`,
-/// `FetchAttachment`, `FetchRawMessage`) through the interactive sender so a
-/// message click is never queued behind a sync, search, or move.
+/// the latter. The app sends through a [`CommandSender`], which puts the
+/// user's own actions (opening, moving, deleting, flagging a message) on the
+/// interactive one: they are never queued behind background work, and they
+/// interrupt a sync that is already running.
 ///
 /// `offline_rx` is the app-wide Work Offline signal (M-40). While it reads
 /// `true` the session parks without connecting: cached folders, messages and
@@ -1603,11 +1792,11 @@ pub async fn run_account_session(
     let mut backoff = INITIAL_BACKOFF;
     const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
-    // A command that arrived while disconnected (see below) and must not be
-    // lost - handed to the next `connect_and_run` so it's the first thing
-    // processed once a session exists again, exactly as if it had arrived
-    // right after connecting.
-    let mut carried_command: Option<AccountCommand> = None;
+    // Commands that arrived while disconnected (see below), or just as the
+    // connection turned out to be dead, and must not be lost. `connect_and_run`
+    // takes them first once a session exists again; any it doesn't reach (the
+    // login failed, say) stay here for the attempt after.
+    let mut carried_commands: VecDeque<AccountCommand> = VecDeque::new();
 
     // Folders whose background-prefetch envelope `FETCH` keeps failing,
     // keyed to a consecutive-failure count. Deliberately lives outside the
@@ -1666,6 +1855,7 @@ pub async fn run_account_session(
                 &config,
                 &commands,
                 &interactive_commands,
+                &mut carried_commands,
                 &events,
                 &cache,
                 &mut local_focus,
@@ -1700,7 +1890,7 @@ pub async fn run_account_session(
             &cache,
             &mailbox_tx,
             &idle_notify_rx,
-            carried_command.take(),
+            &mut carried_commands,
             &mut prefetch_failures,
             &mut local_focus,
             &mut prefetch_policy,
@@ -1799,13 +1989,13 @@ pub async fn run_account_session(
                         }
                         return;
                     }
-                    Ok(other) => carried_command = Some(other),
+                    Ok(other) => carried_commands.push_back(other),
                     Err(_) => {}
                 }
             }
             cmd = interactive_commands.recv() => {
                 if let Ok(other) = cmd {
-                    carried_command = Some(other);
+                    carried_commands.push_back(other);
                 }
             }
         }
@@ -1838,12 +2028,23 @@ async fn wait_offline(
     config: &AccountConfig,
     commands: &async_channel::Receiver<AccountCommand>,
     interactive_commands: &async_channel::Receiver<AccountCommand>,
+    carried_commands: &mut VecDeque<AccountCommand>,
     events: &async_channel::Sender<AccountEvent>,
     cache: &CacheHandle,
     local_focus: &mut LocalFocusSettings,
     prefetch_policy: &mut PrefetchPolicy,
     offline_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> OfflineWait {
+    // Commands accepted before the account went offline. The user's changes
+    // to their mail wait for the reconnect; the rest (outbox, settings,
+    // fetches) is answered now, like anything arriving while parked.
+    for command in std::mem::take(carried_commands) {
+        if command.is_user_action() && !command.is_fetch() {
+            carried_commands.push_back(command);
+        } else if !handle_offline_command(config, events, cache, local_focus, prefetch_policy, command).await {
+            return OfflineWait::Shutdown;
+        }
+    }
     loop {
         tokio::select! {
             changed = offline_rx.changed() => match changed {
@@ -1957,7 +2158,7 @@ async fn connect_and_run(
     cache: &CacheHandle,
     mailbox_tx: &tokio::sync::watch::Sender<MailboxId>,
     idle_notify: &async_channel::Receiver<MailboxId>,
-    mut carried_command: Option<AccountCommand>,
+    carried_commands: &mut VecDeque<AccountCommand>,
     prefetch_failures: &mut HashMap<MailboxId, u32>,
     local_focus: &mut LocalFocusSettings,
     prefetch_policy: &mut PrefetchPolicy,
@@ -2035,7 +2236,26 @@ async fn connect_and_run(
     publish_folders(&folders, &account_id, cache, events).await;
 
     let inbox_id = MailboxId::new(&account_id, "INBOX");
-    // Fresh session: no mailbox is SELECTed yet, so the sync must select INBOX.
+    // Mailboxes *other than the one currently on screen* whose server-side
+    // counts have moved since their message cache was last synced - new mail
+    // landing in a folder that isn't selected/IDLE'd. Plain IDLE only reports
+    // the selected mailbox, and even a freshly re-entered IDLE never reports
+    // a change that happened before it started; the STATUS drain (or, on a
+    // LIST-STATUS connection, the fresh counts of the last LIST) is what
+    // notices. `SyncMailbox`'s cache-hit shortcut consults this so a folder
+    // switch doesn't repaint a stale envelope list just because the cache
+    // happens to be non-empty; `sync_mailbox` clears the entry once it has run
+    // to the end. The currently-open mailbox is only in this set while a sync
+    // of it is waiting to be resumed after a user action interrupted it - see
+    // the resume step after the command drain.
+    let mut sync_state = SyncState::default();
+    // The mailbox the IMAP session is actually SELECTed on, kept current by
+    // everything that SELECTs. This normally tracks `current_mailbox_id`, but
+    // diverges whenever the cache-skip path serves a folder switch without a
+    // SELECT (see `SyncMailbox`). IDLE waits monitor whichever folder is
+    // selected, so before re-entering IDLE we re-SELECT the user's folder if
+    // they've drifted apart. Empty (matching no mailbox) on a fresh session.
+    let mut session_selected = MailboxId(String::new());
     sync_mailbox(
         &mut session,
         &account_id,
@@ -2045,7 +2265,8 @@ async fn connect_and_run(
         cache,
         &mut folders,
         interactive_commands,
-        None,
+        &mut session_selected,
+        &mut sync_state,
         condstore,
         qresync,
         local_focus,
@@ -2063,38 +2284,18 @@ async fn connect_and_run(
         queue_folder_counts(&folders, &inbox_id)
     };
 
-    // Mailboxes *other than the one currently on screen* whose server-side
-    // counts have moved since their message cache was last synced - new mail
-    // landing in a folder that isn't selected/IDLE'd. Plain IDLE only reports
-    // the selected mailbox, and even a freshly re-entered IDLE never reports
-    // a change that happened before it started; the STATUS drain (or, on a
-    // LIST-STATUS connection, the fresh counts of the last LIST) is what
-    // notices. `SyncMailbox`'s cache-hit shortcut consults this so a folder
-    // switch doesn't repaint a stale envelope list just because the cache
-    // happens to be non-empty; a real sync clears the entry once it runs. The
-    // currently-open mailbox never lives in this set - the drain (or the
-    // caller's post-re-list resync) refreshes it immediately since the user
-    // is looking at it right now.
-    let mut dirty_mailboxes: HashSet<MailboxId> = HashSet::new();
     // With LIST-STATUS there is no drain pass to notice count moves later -
     // the comparison runs now, against the pre-list state just carried over
     // from the cache. The open folder (INBOX) is synced above regardless, so
     // only off-screen mailboxes are marked.
     if list_counts_supplied {
         if let Some(known) = &known_folders {
-            mark_count_changes(known, &folders, &inbox_id, &mut dirty_mailboxes);
+            mark_count_changes(known, &folders, &inbox_id, &mut sync_state.dirty);
         }
     }
 
     let mut current_mailbox_name = "INBOX".to_string();
     let mut current_mailbox_id = inbox_id.clone();
-
-    // The mailbox the IMAP session is actually SELECTed on. This normally
-    // tracks `current_mailbox_id`, but diverges whenever the cache-skip path
-    // serves a folder switch without a SELECT (see `SyncMailbox`). IDLE waits
-    // monitor whichever folder is selected, so before re-entering IDLE we
-    // re-SELECT the user's folder if they've drifted apart.
-    let mut session_selected = inbox_id.clone();
 
     // Build the initial prefetch list from all selectable mailboxes except
     // INBOX (already synced above) and any a previous session gave up on
@@ -2285,16 +2486,18 @@ async fn connect_and_run(
                     let open_changed = refresh_folders_targeted(
                         &mut session,
                         &mut folders,
+                        &mut counts_pending,
+                        interactive_commands,
                         &account_id,
                         &ids,
                         &current_mailbox_id,
                         condstore,
                         cache,
                         events,
-                        &mut dirty_mailboxes,
+                        &mut sync_state.dirty,
                     )
                     .await;
-                    sync_mailbox(
+                    let outcome = sync_mailbox(
                         &mut session,
                         &account_id,
                         &path,
@@ -2303,14 +2506,16 @@ async fn connect_and_run(
                         cache,
                         &mut folders,
                         interactive_commands,
-                        Some(&session_selected),
+                        &mut session_selected,
+                        &mut sync_state,
                         condstore,
                         qresync,
                         local_focus,
                     )
                     .await?;
-                    dirty_mailboxes.remove(&sent_id);
-                    session_selected = sent_id.clone();
+                    if outcome == SyncOutcome::Interrupted && sent_id != current_mailbox_id {
+                        let _ = events.send(AccountEvent::MailboxSyncAbandoned { mailbox: sent_id.clone() }).await;
+                    }
                     if session_selected != current_mailbox_id {
                         session.select(&current_mailbox_name).await?;
                         session_selected = current_mailbox_id.clone();
@@ -2328,14 +2533,13 @@ async fn connect_and_run(
                             cache,
                             &mut folders,
                             interactive_commands,
-                            Some(&session_selected),
+                            &mut session_selected,
+                            &mut sync_state,
                             condstore,
                             qresync,
                             local_focus,
                         )
                         .await?;
-                        dirty_mailboxes.remove(&current_mailbox_id);
-                        session_selected = current_mailbox_id.clone();
                     }
                     selection_restored = true;
                 }
@@ -2398,13 +2602,15 @@ async fn connect_and_run(
                             refresh_folders_targeted(
                                 &mut session,
                                 &mut folders,
+                                &mut counts_pending,
+                                interactive_commands,
                                 &account_id,
                                 &[scheduled_id.clone(), inbox_id.clone()],
                                 &current_mailbox_id,
                                 condstore,
                                 cache,
                                 events,
-                                &mut dirty_mailboxes,
+                                &mut sync_state.dirty,
                             )
                             .await;
                             if current_mailbox_id == inbox_id || current_mailbox_id == scheduled_id {
@@ -2417,13 +2623,13 @@ async fn connect_and_run(
                                     cache,
                                     &mut folders,
                                     interactive_commands,
-                                    Some(&session_selected),
+                                    &mut session_selected,
+                                    &mut sync_state,
                                     condstore,
                                     qresync,
                                     local_focus,
                                 )
                                 .await?;
-                                session_selected = current_mailbox_id.clone();
                             }
                         }
                         Err(e) => tracing::warn!("waking snoozed messages failed: {e}"),
@@ -2448,7 +2654,7 @@ async fn connect_and_run(
         // is checked next, ahead of the background command queue: a real
         // server-observed change outranks queued busywork (a sync, a move, a
         // search), but never outranks an explicit user click already queued.
-        let wake = match carried_command.take() {
+        let wake = match carried_commands.pop_front() {
             Some(cmd) => Wake::Command(cmd),
             None => match interactive_commands.try_recv() {
                 Ok(cmd) => Wake::Command(cmd),
@@ -2635,7 +2841,18 @@ async fn connect_and_run(
                                     }
 
                                     drop(stop_source);
-                                    session = handle.done().await?;
+                                    match handle.done().await {
+                                        Ok(reclaimed) => session = reclaimed,
+                                        Err(e) => {
+                                            // The connection died under IDLE, which often only
+                                            // shows once a command needs it. Keep the command
+                                            // for the reconnect.
+                                            if let Wake::Command(command) = wake {
+                                                carried_commands.push_front(command);
+                                            }
+                                            return Err(e.into());
+                                        }
+                                    }
                                     wake
                                 }
                             }
@@ -2668,14 +2885,13 @@ async fn connect_and_run(
                     cache,
                     &mut folders,
                     interactive_commands,
-                    Some(&session_selected),
+                    &mut session_selected,
+                    &mut sync_state,
                     condstore,
                     qresync,
                     local_focus,
                 )
                 .await?;
-                dirty_mailboxes.remove(&current_mailbox_id);
-                session_selected = current_mailbox_id.clone();
             }
             Wake::Idle(Err(e)) => return Err(Error::Imap(e)),
             Wake::IdlePush(mailbox_id) => match idle_push_outcome(&mailbox_id, &current_mailbox_id) {
@@ -2701,17 +2917,16 @@ async fn connect_and_run(
                         cache,
                         &mut folders,
                         interactive_commands,
-                        Some(&session_selected),
+                        &mut session_selected,
+                        &mut sync_state,
                         condstore,
                         qresync,
                         local_focus,
                     )
                     .await?;
-                    dirty_mailboxes.remove(&current_mailbox_id);
-                    session_selected = current_mailbox_id.clone();
                 }
                 PushOutcome::MarkDirty => {
-                    dirty_mailboxes.insert(mailbox_id);
+                    sync_state.dirty.insert(mailbox_id);
                 }
             },
             Wake::Command(cmd) => woke_on_command = Some(cmd),
@@ -2723,12 +2938,7 @@ async fn connect_and_run(
         }
 
         // Process the command that woke us (if any), then drain any further
-        // commands queued up while we were mid-teardown. `pending` (rather
-        // than a plain `for`-over-`try_recv()`) exists so `FetchBody`'s arm
-        // below can peek further ahead in the queue to coalesce same-mailbox
-        // requests (`coalesce_fetch_body`) and push back whatever it decided
-        // not to coalesce - it needs somewhere to put that back other than
-        // the channel itself.
+        // commands queued up while we were mid-teardown.
         //
         // Interactive commands are drained *ahead of* `pending` and the
         // background channel: they're user-facing (open a message, fetch an
@@ -2737,17 +2947,22 @@ async fn connect_and_run(
         // The only work a click still waits on is the one command in flight
         // when it arrived (the connection is one-command-at-a-time, so an
         // in-flight round trip can't be interrupted) - and the background
-        // work yields before every round trip (`no_commands_pending`), so
-        // that in-flight command is itself bounded.
-        let mut pending: VecDeque<AccountCommand> = woke_on_command.into_iter().collect();
+        // work yields before every round trip (`no_work_pending`, and
+        // `sync_mailbox`'s own checks), so that in-flight command is itself
+        // bounded.
+        //
+        // `front` holds interactive commands already taken off the channel -
+        // the one that woke us, or one `coalesce_fetch_body` put back. They
+        // are older than anything still queued there, so they run first: a
+        // move must not be overtaken by its own undo.
+        let (mut front, mut pending): (VecDeque<AccountCommand>, VecDeque<AccountCommand>) = woke_on_command.into_iter().partition(AccountCommand::is_user_action);
         loop {
-            let command = match interactive_commands.try_recv() {
-                Ok(cmd) => cmd,
-                Err(_) => match pending.pop_front().or_else(|| commands.try_recv().ok()) {
-                    Some(cmd) => cmd,
-                    None => break,
-                },
-            };
+            let next = front
+                .pop_front()
+                .or_else(|| interactive_commands.try_recv().ok())
+                .or_else(|| pending.pop_front())
+                .or_else(|| commands.try_recv().ok());
+            let Some(command) = next else { break };
             match command {
                 AccountCommand::Shutdown => {
                     let _ = session.logout().await;
@@ -2764,7 +2979,7 @@ async fn connect_and_run(
                         events,
                         condstore,
                         has_list_status,
-                        &mut dirty_mailboxes,
+                        &mut sync_state.dirty,
                     )
                     .await?;
                     sync_mailbox(
@@ -2776,13 +2991,13 @@ async fn connect_and_run(
                         cache,
                         &mut folders,
                         interactive_commands,
-                        Some(&session_selected),
+                        &mut session_selected,
+                        &mut sync_state,
                         condstore,
                         qresync,
                         local_focus,
                     )
                     .await?;
-                    session_selected = current_mailbox_id.clone();
                     // Add any newly-discovered folders to the prefetch queue
                     // rather than discarding whatever pass is already in
                     // flight: `Refresh` fires far more often than "a folder
@@ -2800,7 +3015,10 @@ async fn connect_and_run(
                     // MailboxId is "<account_id>:<folder path>"; recover the folder path.
                     if let Some(path) = mailbox_id.0.strip_prefix(&format!("{}:", account_id.0)) {
                         current_mailbox_name = path.to_string();
-                        current_mailbox_id = mailbox_id;
+                        let previous = std::mem::replace(&mut current_mailbox_id, mailbox_id);
+                        if previous != current_mailbox_id && sync_state.dirty.contains(&previous) {
+                            let _ = events.send(AccountEvent::MailboxSyncAbandoned { mailbox: previous }).await;
+                        }
                         // Tell the dedicated IDLE connection (if running)
                         // which mailbox to watch now - see `run_idle_connection`.
                         // `send_replace` never blocks and simply overwrites
@@ -2836,7 +3054,7 @@ async fn connect_and_run(
                         // that makes the cached envelope list stale even
                         // though it's non-empty, so the shortcut below must
                         // not apply to it.
-                        let cached = !dirty_mailboxes.contains(&current_mailbox_id)
+                        let cached = !sync_state.dirty.contains(&current_mailbox_id)
                             && cache_op(cache, {
                                 let mailbox = current_mailbox_id.clone();
                                 move |c| c.has_messages(&mailbox)
@@ -2858,14 +3076,13 @@ async fn connect_and_run(
                             cache,
                             &mut folders,
                             interactive_commands,
-                            Some(&session_selected),
+                            &mut session_selected,
+                            &mut sync_state,
                             condstore,
                             qresync,
                             local_focus,
                         )
                         .await?;
-                        session_selected = current_mailbox_id.clone();
-                        dirty_mailboxes.remove(&current_mailbox_id);
                     }
                 }
                 AccountCommand::FetchBody { mailbox, uid } => {
@@ -2889,7 +3106,7 @@ async fn connect_and_run(
                     // channel, which the drain loop empties ahead of
                     // background work - that's where every `FetchBody`
                     // travels.
-                    let uids = coalesce_fetch_body(&mailbox, uid, &mut pending, interactive_commands);
+                    let uids = coalesce_fetch_body(&mailbox, uid, &mut front, interactive_commands);
                     if session_selected != mailbox {
                         session.select(&path).await?;
                         session_selected = mailbox.clone();
@@ -3192,7 +3409,7 @@ async fn connect_and_run(
                             events,
                             condstore,
                             has_list_status,
-                            &mut dirty_mailboxes,
+                            &mut sync_state.dirty,
                         )
                         .await?;
                         // The re-list's LIST-STATUS counts said the open
@@ -3209,14 +3426,13 @@ async fn connect_and_run(
                                 cache,
                                 &mut folders,
                                 interactive_commands,
-                                Some(&session_selected),
+                                &mut session_selected,
+                                &mut sync_state,
                                 condstore,
                                 qresync,
                                 local_focus,
                             )
                             .await?;
-                            dirty_mailboxes.remove(&current_mailbox_id);
-                            session_selected = current_mailbox_id.clone();
                         }
                     }
                 }
@@ -3354,13 +3570,15 @@ async fn connect_and_run(
                             refresh_folders_targeted(
                                 &mut session,
                                 &mut folders,
+                                &mut counts_pending,
+                                interactive_commands,
                                 &account_id,
                                 &ids,
                                 &current_mailbox_id,
                                 condstore,
                                 cache,
                                 events,
-                                &mut dirty_mailboxes,
+                                &mut sync_state.dirty,
                             )
                             .await;
                             sync_mailbox(
@@ -3372,13 +3590,13 @@ async fn connect_and_run(
                                 cache,
                                 &mut folders,
                                 interactive_commands,
-                                Some(&session_selected),
+                                &mut session_selected,
+                                &mut sync_state,
                                 condstore,
                                 qresync,
                                 local_focus,
                             )
                             .await?;
-                            session_selected = current_mailbox_id.clone();
                         }
                         Err(e) => {
                             let _ = events
@@ -3428,13 +3646,15 @@ async fn connect_and_run(
                             refresh_folders_targeted(
                                 &mut session,
                                 &mut folders,
+                                &mut counts_pending,
+                                interactive_commands,
                                 &account_id,
                                 &ids,
                                 &current_mailbox_id,
                                 condstore,
                                 cache,
                                 events,
-                                &mut dirty_mailboxes,
+                                &mut sync_state.dirty,
                             )
                             .await;
                             sync_mailbox(
@@ -3446,13 +3666,13 @@ async fn connect_and_run(
                                 cache,
                                 &mut folders,
                                 interactive_commands,
-                                Some(&session_selected),
+                                &mut session_selected,
+                                &mut sync_state,
                                 condstore,
                                 qresync,
                                 local_focus,
                             )
                             .await?;
-                            session_selected = current_mailbox_id.clone();
                         }
                         Err(e) => {
                             let _ = events
@@ -3507,13 +3727,15 @@ async fn connect_and_run(
                             refresh_folders_targeted(
                                 &mut session,
                                 &mut folders,
+                                &mut counts_pending,
+                                interactive_commands,
                                 &account_id,
                                 &[mailbox.clone(), target.clone()],
                                 &current_mailbox_id,
                                 condstore,
                                 cache,
                                 events,
-                                &mut dirty_mailboxes,
+                                &mut sync_state.dirty,
                             )
                             .await;
                             sync_mailbox(
@@ -3525,13 +3747,13 @@ async fn connect_and_run(
                                 cache,
                                 &mut folders,
                                 interactive_commands,
-                                Some(&session_selected),
+                                &mut session_selected,
+                                &mut sync_state,
                                 condstore,
                                 qresync,
                                 local_focus,
                             )
                             .await?;
-                            session_selected = current_mailbox_id.clone();
                         }
                         Err(e) => {
                             let _ = events
@@ -3620,13 +3842,15 @@ async fn connect_and_run(
                             refresh_folders_targeted(
                                 &mut session,
                                 &mut folders,
+                                &mut counts_pending,
+                                interactive_commands,
                                 &account_id,
                                 &[moved_from.clone(), moved_to.clone()],
                                 &current_mailbox_id,
                                 condstore,
                                 cache,
                                 events,
-                                &mut dirty_mailboxes,
+                                &mut sync_state.dirty,
                             )
                             .await;
                             sync_mailbox(
@@ -3638,13 +3862,13 @@ async fn connect_and_run(
                                 cache,
                                 &mut folders,
                                 interactive_commands,
-                                Some(&session_selected),
+                                &mut session_selected,
+                                &mut sync_state,
                                 condstore,
                                 qresync,
                                 local_focus,
                             )
                             .await?;
-                            session_selected = current_mailbox_id.clone();
                         }
                         Err(e) => {
                             tracing::warn!(%moved_from, %moved_to, "undo move failed: {e}");
@@ -3686,13 +3910,15 @@ async fn connect_and_run(
                             refresh_folders_targeted(
                                 &mut session,
                                 &mut folders,
+                                &mut counts_pending,
+                                interactive_commands,
                                 &account_id,
                                 std::slice::from_ref(&target),
                                 &current_mailbox_id,
                                 condstore,
                                 cache,
                                 events,
-                                &mut dirty_mailboxes,
+                                &mut sync_state.dirty,
                             )
                             .await;
                             sync_mailbox(
@@ -3704,13 +3930,13 @@ async fn connect_and_run(
                                 cache,
                                 &mut folders,
                                 interactive_commands,
-                                Some(&session_selected),
+                                &mut session_selected,
+                                &mut sync_state,
                                 condstore,
                                 qresync,
                                 local_focus,
                             )
                             .await?;
-                            session_selected = current_mailbox_id.clone();
                         }
                         Err(e) => {
                             tracing::warn!(%mailbox, %target, "copy failed: {e}");
@@ -3748,13 +3974,15 @@ async fn connect_and_run(
                             refresh_folders_targeted(
                                 &mut session,
                                 &mut folders,
+                                &mut counts_pending,
+                                interactive_commands,
                                 &account_id,
                                 std::slice::from_ref(&copied_to),
                                 &current_mailbox_id,
                                 condstore,
                                 cache,
                                 events,
-                                &mut dirty_mailboxes,
+                                &mut sync_state.dirty,
                             )
                             .await;
                             sync_mailbox(
@@ -3766,13 +3994,13 @@ async fn connect_and_run(
                                 cache,
                                 &mut folders,
                                 interactive_commands,
-                                Some(&session_selected),
+                                &mut session_selected,
+                                &mut sync_state,
                                 condstore,
                                 qresync,
                                 local_focus,
                             )
                             .await?;
-                            session_selected = current_mailbox_id.clone();
                         }
                         Err(e) => {
                             tracing::warn!(%copied_from, %copied_to, "undo copy failed: {e}");
@@ -3809,13 +4037,15 @@ async fn connect_and_run(
                             refresh_folders_targeted(
                                 &mut session,
                                 &mut folders,
+                                &mut counts_pending,
+                                interactive_commands,
                                 &account_id,
                                 std::slice::from_ref(&mailbox),
                                 &current_mailbox_id,
                                 condstore,
                                 cache,
                                 events,
-                                &mut dirty_mailboxes,
+                                &mut sync_state.dirty,
                             )
                             .await;
                             sync_mailbox(
@@ -3827,13 +4057,13 @@ async fn connect_and_run(
                                 cache,
                                 &mut folders,
                                 interactive_commands,
-                                Some(&session_selected),
+                                &mut session_selected,
+                                &mut sync_state,
                                 condstore,
                                 qresync,
                                 local_focus,
                             )
                             .await?;
-                            session_selected = current_mailbox_id.clone();
                         }
                         Err(e) => {
                             let _ = events.send(AccountEvent::Error(format!("Couldn't empty folder: {e}"))).await;
@@ -3863,13 +4093,15 @@ async fn connect_and_run(
                             refresh_folders_targeted(
                                 &mut session,
                                 &mut folders,
+                                &mut counts_pending,
+                                interactive_commands,
                                 &account_id,
                                 std::slice::from_ref(&mailbox),
                                 &current_mailbox_id,
                                 condstore,
                                 cache,
                                 events,
-                                &mut dirty_mailboxes,
+                                &mut sync_state.dirty,
                             )
                             .await;
                             sync_mailbox(
@@ -3881,13 +4113,13 @@ async fn connect_and_run(
                                 cache,
                                 &mut folders,
                                 interactive_commands,
-                                Some(&session_selected),
+                                &mut session_selected,
+                                &mut sync_state,
                                 condstore,
                                 qresync,
                                 local_focus,
                             )
                             .await?;
-                            session_selected = current_mailbox_id.clone();
                         }
                         Err(e) => {
                             let _ = events.send(AccountEvent::Error(format!("Couldn't mark folder as read: {e}"))).await;
@@ -3925,7 +4157,7 @@ async fn connect_and_run(
                         events,
                         condstore,
                         has_list_status,
-                        &mut dirty_mailboxes,
+                        &mut sync_state.dirty,
                     )
                     .await?;
                     queue_new_prefetch_mailboxes(&mut prefetch, &folders, &current_mailbox_id, prefetch_failures);
@@ -3992,6 +4224,9 @@ async fn connect_and_run(
                                 }
                             }
                             if current_mailbox_id != current_before {
+                                if sync_state.dirty.remove(&current_before) {
+                                    let _ = events.send(AccountEvent::MailboxSyncAbandoned { mailbox: current_before }).await;
+                                }
                                 current_mailbox_name = crate::mailbox_name::mailbox_path(&account_id, &current_mailbox_id).unwrap_or("INBOX").to_string();
                                 mailbox_tx.send_replace(current_mailbox_id.clone());
                             }
@@ -4015,7 +4250,7 @@ async fn connect_and_run(
                         events,
                         condstore,
                         has_list_status,
-                        &mut dirty_mailboxes,
+                        &mut sync_state.dirty,
                     )
                     .await?;
                     queue_new_prefetch_mailboxes(&mut prefetch, &folders, &current_mailbox_id, prefetch_failures);
@@ -4028,13 +4263,13 @@ async fn connect_and_run(
                         cache,
                         &mut folders,
                         interactive_commands,
-                        Some(&session_selected),
+                        &mut session_selected,
+                        &mut sync_state,
                         condstore,
                         qresync,
                         local_focus,
                     )
                     .await?;
-                    session_selected = current_mailbox_id.clone();
                 }
                 command @ (AccountCommand::SnoozeMessage { .. } | AccountCommand::SnoozeMessages { .. }) => {
                     let (mailbox, uids, until) = match command {
@@ -4067,7 +4302,7 @@ async fn connect_and_run(
                                         events,
                                         condstore,
                                         has_list_status,
-                                        &mut dirty_mailboxes,
+                                        &mut sync_state.dirty,
                                     )
                                     .await?;
                                 }
@@ -4131,13 +4366,15 @@ async fn connect_and_run(
                                                 refresh_folders_targeted(
                                                     &mut session,
                                                     &mut folders,
+                                                    &mut counts_pending,
+                                                    interactive_commands,
                                                     &account_id,
                                                     &[mailbox.clone(), scheduled_id.clone()],
                                                     &current_mailbox_id,
                                                     condstore,
                                                     cache,
                                                     events,
-                                                    &mut dirty_mailboxes,
+                                                    &mut sync_state.dirty,
                                                 )
                                                 .await;
                                                 on_server = true;
@@ -4176,13 +4413,13 @@ async fn connect_and_run(
                         cache,
                         &mut folders,
                         interactive_commands,
-                        Some(&session_selected),
+                        &mut session_selected,
+                        &mut sync_state,
                         condstore,
                         qresync,
                         local_focus,
                     )
                     .await?;
-                    session_selected = current_mailbox_id.clone();
                 }
                 AccountCommand::UnsnoozeMessages { mailbox, uids } => {
                     // Undo of a server-side snooze (the move ledger says these
@@ -4223,13 +4460,15 @@ async fn connect_and_run(
                                 refresh_folders_targeted(
                                     &mut session,
                                     &mut folders,
+                                    &mut counts_pending,
+                                    interactive_commands,
                                     &account_id,
                                     &[mailbox.clone(), scheduled_id.clone()],
                                     &current_mailbox_id,
                                     condstore,
                                     cache,
                                     events,
-                                    &mut dirty_mailboxes,
+                                    &mut sync_state.dirty,
                                 )
                                 .await;
                             }
@@ -4256,13 +4495,13 @@ async fn connect_and_run(
                         cache,
                         &mut folders,
                         interactive_commands,
-                        Some(&session_selected),
+                        &mut session_selected,
+                        &mut sync_state,
                         condstore,
                         qresync,
                         local_focus,
                     )
                     .await?;
-                    session_selected = current_mailbox_id.clone();
                 }
                 AccountCommand::WakeSnoozed { mailbox, uids } => {
                     // "Unsnooze" on a message waiting in Scheduled (item 1.15):
@@ -4296,13 +4535,15 @@ async fn connect_and_run(
                             refresh_folders_targeted(
                                 &mut session,
                                 &mut folders,
+                                &mut counts_pending,
+                                interactive_commands,
                                 &account_id,
                                 &[scheduled_id.clone(), inbox_id.clone()],
                                 &current_mailbox_id,
                                 condstore,
                                 cache,
                                 events,
-                                &mut dirty_mailboxes,
+                                &mut sync_state.dirty,
                             )
                             .await;
                             sync_mailbox(
@@ -4314,13 +4555,13 @@ async fn connect_and_run(
                                 cache,
                                 &mut folders,
                                 interactive_commands,
-                                Some(&session_selected),
+                                &mut session_selected,
+                                &mut sync_state,
                                 condstore,
                                 qresync,
                                 local_focus,
                             )
                             .await?;
-                            session_selected = current_mailbox_id.clone();
                         }
                         Err(e) => {
                             let _ = events.send(AccountEvent::Error(format!("Couldn't unsnooze: {e}"))).await;
@@ -4379,13 +4620,13 @@ async fn connect_and_run(
                                     cache,
                                     &mut folders,
                                     interactive_commands,
-                                    Some(&session_selected),
+                                    &mut session_selected,
+                                    &mut sync_state,
                                     condstore,
                                     qresync,
                                     local_focus,
                                 )
                                 .await?;
-                                session_selected = current_mailbox_id.clone();
                             }
                             // A \Seen store changes the folder's unread count;
                             // patch it locally so the sidebar reflects the
@@ -4466,13 +4707,13 @@ async fn connect_and_run(
                                     cache,
                                     &mut folders,
                                     interactive_commands,
-                                    Some(&session_selected),
+                                    &mut session_selected,
+                                    &mut sync_state,
                                     condstore,
                                     qresync,
                                     local_focus,
                                 )
                                 .await?;
-                                session_selected = current_mailbox_id.clone();
                             }
                             // Best-effort delta scaled by batch size, same
                             // caveat as the single-message case above (and
@@ -4578,13 +4819,13 @@ async fn connect_and_run(
                                         cache,
                                         &mut folders,
                                         interactive_commands,
-                                        Some(&session_selected),
+                                        &mut session_selected,
+                                        &mut sync_state,
                                         condstore,
                                         qresync,
                                         local_focus,
                                     )
                                     .await?;
-                                    session_selected = current_mailbox_id.clone();
                                 }
                                 emit_categories_changed(events, &summaries, &add, &remove).await;
                             }
@@ -4618,13 +4859,13 @@ async fn connect_and_run(
                                 cache,
                                 &mut folders,
                                 interactive_commands,
-                                Some(&session_selected),
+                                &mut session_selected,
+                                &mut sync_state,
                                 condstore,
                                 qresync,
                                 local_focus,
                             )
                             .await?;
-                            session_selected = current_mailbox_id.clone();
                         }
                     }
                 }
@@ -4683,13 +4924,13 @@ async fn connect_and_run(
                                         cache,
                                         &mut folders,
                                         interactive_commands,
-                                        Some(&session_selected),
+                                        &mut session_selected,
+                                        &mut sync_state,
                                         condstore,
                                         qresync,
                                         local_focus,
                                     )
                                     .await?;
-                                    session_selected = current_mailbox_id.clone();
                                 }
                                 emit_categories_changed(events, &summaries, &add, &remove).await;
                             }
@@ -4723,13 +4964,13 @@ async fn connect_and_run(
                                 cache,
                                 &mut folders,
                                 interactive_commands,
-                                Some(&session_selected),
+                                &mut session_selected,
+                                &mut sync_state,
                                 condstore,
                                 qresync,
                                 local_focus,
                             )
                             .await?;
-                            session_selected = current_mailbox_id.clone();
                         }
                     }
                 }
@@ -4773,13 +5014,13 @@ async fn connect_and_run(
                                     cache,
                                     &mut folders,
                                     interactive_commands,
-                                    Some(&session_selected),
+                                    &mut session_selected,
+                                    &mut sync_state,
                                     condstore,
                                     qresync,
                                     local_focus,
                                 )
                                 .await?;
-                                session_selected = current_mailbox_id.clone();
                             }
                         }
                         Err(e) => {
@@ -5042,6 +5283,29 @@ async fn connect_and_run(
             }
         }
 
+        // --- resume an interrupted sync of the open folder ---
+        // Whatever interrupted it has been dealt with by the drain above. An
+        // interruption always leaves a command queued, so the loop is sure to
+        // pass here again before it can go idle.
+        if sync_state.dirty.contains(&current_mailbox_id) && no_work_pending(commands, interactive_commands, idle_notify) {
+            sync_mailbox(
+                &mut session,
+                &account_id,
+                &current_mailbox_name,
+                &current_mailbox_id,
+                events,
+                cache,
+                &mut folders,
+                interactive_commands,
+                &mut session_selected,
+                &mut sync_state,
+                condstore,
+                qresync,
+                local_focus,
+            )
+            .await?;
+        }
+
         // --- folder-count STATUS drain (cooperative) ---
         // Runs to completion in this one iteration rather than a few calls
         // per IDLE cycle: a STATUS is a single round trip, so a whole pass is
@@ -5086,19 +5350,19 @@ async fn connect_and_run(
                             cache,
                             &mut folders,
                             interactive_commands,
-                            Some(&session_selected),
+                            &mut session_selected,
+                            &mut sync_state,
                             condstore,
                             qresync,
                             local_focus,
                         )
                         .await?;
-                        session_selected = current_mailbox_id.clone();
                     } else {
                         // Not on screen right now - the message cache (if
                         // any) no longer matches the server's count for this
                         // mailbox, so a later folder switch must not serve it
                         // from cache until a real sync runs.
-                        dirty_mailboxes.insert(mailbox_id);
+                        sync_state.dirty.insert(mailbox_id);
                     }
                 }
                 since_emit += 1;
@@ -5232,25 +5496,34 @@ async fn connect_and_run(
                     .and_then(|r| r.ok())
                     .unwrap_or(true);
                     let fetch_from = mailbox_meta.exists.saturating_sub(prefetch_policy.folder_limit.saturating_sub(1)).max(1);
-                    let seq_range = format!("{fetch_from}:*");
                     let started = std::time::Instant::now();
                     // `RFC822.SIZE` rides along so the oversized-message
                     // filter below has a size to compare against; indexing
                     // adds the items `summary_from_fetch` builds a summary from.
                     let items = if index_envelopes { ENVELOPE_FETCH_ITEMS } else { STRUCTURE_ONLY_FETCH_ITEMS };
-                    let fetches: Vec<_> = match session.fetch(&seq_range, items).await {
-                        Ok(stream) => match stream.try_collect().await {
-                            Ok(fetches) => {
-                                // A clean pass clears any prior failures, so a
-                                // one-off blip never accumulates toward the
-                                // skip limit.
-                                prefetch_failures.remove(&mailbox_id);
-                                fetches
-                            }
+                    let mut fetches: Vec<Fetch> = Vec::new();
+                    let mut interrupted = false;
+                    for range in sequence_ranges(fetch_from, mailbox_meta.exists, PREFETCH_ENVELOPE_CHUNK) {
+                        if !no_work_pending(commands, interactive_commands, idle_notify) {
+                            interrupted = true;
+                            break;
+                        }
+                        let chunk: std::result::Result<Vec<Fetch>, _> = match session.fetch(&range, items).await {
+                            Ok(stream) => stream.try_collect().await,
+                            Err(e) => Err(e),
+                        };
+                        match chunk {
+                            Ok(chunk) => fetches.extend(chunk),
                             Err(e) => return Err(note_prefetch_failure(prefetch_failures, &mailbox_id, e.into())),
-                        },
-                        Err(e) => return Err(note_prefetch_failure(prefetch_failures, &mailbox_id, e.into())),
-                    };
+                        }
+                    }
+                    if interrupted {
+                        // Start this folder's envelope pass again afterwards.
+                        continue;
+                    }
+                    // A clean pass clears any prior failures, so a one-off
+                    // blip never accumulates toward the skip limit.
+                    prefetch_failures.remove(&mailbox_id);
                     let envelope_fetch_elapsed_ms = started.elapsed().as_millis();
 
                     if index_envelopes {
@@ -6934,7 +7207,7 @@ fn queue_folder_counts(folders: &[Mailbox], current: &MailboxId) -> VecDeque<Mai
 }
 
 /// Pulls every already-queued `FetchBody` command for `mailbox` out of
-/// `pending`/`commands` into one uid batch, so the main loop's `FetchBody`
+/// `pending`/`interactive_commands` into one uid batch, so the main loop's `FetchBody`
 /// handler can answer them all with a single `UID FETCH` instead of one round
 /// trip per message - the common case when a user pages quickly through
 /// several uncached messages, each selection change queuing its own
@@ -6944,9 +7217,9 @@ fn queue_folder_counts(folders: &[Mailbox], current: &MailboxId) -> VecDeque<Mai
 /// doesn't coalesce - a different mailbox, or a different command entirely -
 /// is put back on the *front* of `pending` so it's the very next thing the
 /// main loop processes, exactly as if it had never been peeked at. `pending`
-/// is checked first, then `interactive_commands` - `FetchBody` only ever
-/// travels on the interactive channel, so that's where the remaining
-/// same-mailbox requests are queued.
+/// (the main loop's `front`) is checked first, then `interactive_commands` -
+/// `FetchBody` only ever travels on the interactive channel, so that's where
+/// the remaining same-mailbox requests are queued.
 fn coalesce_fetch_body(mailbox: &MailboxId, first_uid: Uid, pending: &mut VecDeque<AccountCommand>, interactive_commands: &async_channel::Receiver<AccountCommand>) -> Vec<Uid> {
     let mut uids = vec![first_uid];
     while let Some(next) = pending.pop_front().or_else(|| interactive_commands.try_recv().ok()) {
@@ -7094,10 +7367,16 @@ async fn relist_folders(
 /// full-relist path, so the cache-hit shortcut can't serve a stale envelope
 /// list for a folder whose count moved off-screen. Returns whether
 /// `current`'s own counts changed, mirroring `relist_folders`'s `open_changed`.
+///
+/// With another user action already waiting, the round trips are left to the
+/// STATUS drain and the folders assumed changed, so a burst of moves isn't
+/// slowed by bookkeeping after each one.
 #[allow(clippy::too_many_arguments)]
 async fn refresh_folders_targeted(
     session: &mut Session<SessionStream>,
     folders: &mut [Mailbox],
+    counts_pending: &mut VecDeque<MailboxId>,
+    interactive_commands: &async_channel::Receiver<AccountCommand>,
     account_id: &AccountId,
     ids: &[MailboxId],
     current: &MailboxId,
@@ -7109,6 +7388,16 @@ async fn refresh_folders_targeted(
     let mut open_changed = false;
     let mut any_changed = false;
     for id in ids {
+        if !interactive_commands.is_empty() {
+            dirty_mailboxes.insert(id.clone());
+            // The open folder's resync works out its counts by itself.
+            if id == current {
+                open_changed = true;
+            } else if !counts_pending.contains(id) {
+                counts_pending.push_back(id.clone());
+            }
+            continue;
+        }
         let Some(index) = folders.iter().position(|m| m.id == *id) else {
             continue;
         };
@@ -7266,11 +7555,27 @@ async fn sync_mailbox(
     cache: &CacheHandle,
     folders: &mut [Mailbox],
     interactive_commands: &async_channel::Receiver<AccountCommand>,
-    session_selected: Option<&MailboxId>,
+    session_selected: &mut MailboxId,
+    sync_state: &mut SyncState,
     condstore: bool,
     qresync: bool,
     local_focus: &LocalFocusSettings,
-) -> Result<()> {
+) -> Result<SyncOutcome> {
+    // A user action already waiting goes first. Nothing has been sent yet, so
+    // the session stays on whatever folder it was on.
+    if !interactive_commands.is_empty() {
+        let baseline = folders.iter().find(|f| f.id == *mailbox_id).and_then(|f| f.highest_modseq);
+        let would_be_delta = *session_selected == *mailbox_id && condstore && baseline.is_some();
+        let progress = sync_state.interrupted.remove(mailbox_id).unwrap_or_else(|| InterruptedSync {
+            full: !would_be_delta,
+            baseline,
+            uidvalidity: UidValidity(0),
+            envelopes: HashMap::new(),
+            bodies: Vec::new(),
+        });
+        return Ok(sync_state.interrupt(mailbox_id, progress));
+    }
+    let resumed = sync_state.interrupted.remove(mailbox_id);
     let _ = events.send(AccountEvent::MailboxSyncStarted { mailbox: mailbox_id.clone() }).await;
     // Any change already reported to this connection is covered by the fetch
     // below (the server only reports what it has added to this connection's
@@ -7281,21 +7586,30 @@ async fn sync_mailbox(
     take_mailbox_change(&session.unsolicited_responses);
     let is_sent = folders.iter().find(|f| f.id == *mailbox_id).is_some_and(|f| matches!(f.role, MailboxRole::Sent));
     let is_inbox = folders.iter().find(|f| f.id == *mailbox_id).is_some_and(|f| matches!(f.role, MailboxRole::Inbox));
-    // `None` = a fresh session with nothing SELECTed yet (the connect-time
-    // INBOX sync). Otherwise, when the session is already on this folder -
+    // When the session is already on this folder -
     // the IDLE wake path guarantees it via the pre-IDLE re-select, and
     // `FETCH 1:*` on the selected folder doesn't require being re-selected -
     // skip the SELECT: it would be a round trip on every wake that returns
     // nothing the fetch below doesn't already imply. Its `uidvalidity` is
     // then taken from the folder list, which the SELECT/STATUS paths keep
     // fresh (see the pre-IDLE re-select's write-back above).
-    let already_selected = session_selected.is_some_and(|selected| selected == mailbox_id);
+    // Resuming an interrupted full sync SELECTs regardless, which also keeps
+    // it off the delta path below.
+    let already_selected = *session_selected == *mailbox_id && !resumed.as_ref().is_some_and(|r| r.full);
     let mailbox_meta = if already_selected { None } else { Some(session.select(folder_path).await?) };
+    *session_selected = mailbox_id.clone();
     let uidvalidity = mailbox_meta
         .as_ref()
         .map(|meta| UidValidity(meta.uid_validity.unwrap_or(0)))
         .or_else(|| folders.iter().find(|f| f.id == *mailbox_id).map(|f| f.uidvalidity))
         .unwrap_or(UidValidity(0));
+    let resumed_baseline = resumed.as_ref().and_then(|r| r.baseline);
+    // What the interrupted sync had already fetched, unless the mailbox has
+    // been re-created since and its uids name other messages.
+    let (mut fetched_envelopes, resumed_bodies) = match resumed {
+        Some(progress) if progress.uidvalidity == uidvalidity => (progress.envelopes, progress.bodies),
+        _ => (HashMap::new(), Vec::new()),
+    };
     // The display list shows every message in the folder, so every sync
     // still learns the full current UID set: any window - UID or sequence -
     // silently drops the older mail that large folders like Gmail's All Mail
@@ -7329,7 +7643,7 @@ async fn sync_mailbox(
     .await
     .and_then(|r| r.ok())
     .unwrap_or_default();
-    let baseline = folders.iter().find(|f| f.id == *mailbox_id).and_then(|f| f.highest_modseq);
+    let baseline = resumed_baseline.or_else(|| folders.iter().find(|f| f.id == *mailbox_id).and_then(|f| f.highest_modseq));
     let delta = already_selected && condstore && baseline.is_some();
     let flag_fetches: Vec<_> = if delta {
         // The `MODSEQ` data item rides along so the fetch's responses carry
@@ -7338,7 +7652,29 @@ async fn sync_mailbox(
         let bound = baseline.expect("delta requires a baseline, checked above");
         session.fetch("1:*", &format!("(UID FLAGS MODSEQ) (CHANGEDSINCE {bound})")).await?.try_collect().await?
     } else {
-        session.fetch("1:*", "(UID FLAGS)").await?.try_collect().await?
+        // In ranges when the SELECT just told us how many messages there are.
+        let ranges = match &mailbox_meta {
+            Some(meta) => sequence_ranges(1, meta.exists, SYNC_FLAGS_CHUNK),
+            None => vec!["1:*".to_string()],
+        };
+        let mut fetches = Vec::new();
+        for range in &ranges {
+            if !interactive_commands.is_empty() {
+                return Ok(sync_state.interrupt(
+                    mailbox_id,
+                    InterruptedSync {
+                        full: true,
+                        baseline: None,
+                        uidvalidity,
+                        envelopes: fetched_envelopes,
+                        bodies: resumed_bodies,
+                    },
+                ));
+            }
+            let chunk: Vec<_> = session.fetch(range, "(UID FLAGS)").await?.try_collect().await?;
+            fetches.extend(chunk);
+        }
+        fetches
     };
     // The full current UID set. On the plain-CONDSTORE delta it comes from
     // `UID SEARCH ALL`, run *after* the fetch: a message arriving between the
@@ -7425,23 +7761,40 @@ async fn sync_mailbox(
     // `has_attachment` without any body fetch - it's what lets opening a
     // message download only its text parts.
     if !new_uids.is_empty() {
-        // An empty pre-sync cache means this is the folder's first sync (or a
-        // UIDVALIDITY change wiped everything cached), so the new set *is* the
-        // whole folder - `1:*` then covers it in one short command line where
-        // spelling out every uid could exceed the server's command-line limit
-        // (the same `1:*` the flag fetch above already uses). Otherwise the
-        // new arrivals are chunked into server-safe sequence-set lines.
-        let fetches: Vec<_> = if cached.is_empty() {
-            session.uid_fetch("1:*", ENVELOPE_FETCH_ITEMS).await?.try_collect().await?
-        } else {
-            let mut fetches = Vec::new();
-            for uid_set in &uid_set_chunks(&new_uids) {
-                let chunk: Vec<_> = session.uid_fetch(uid_set, ENVELOPE_FETCH_ITEMS).await?.try_collect().await?;
-                fetches.extend(chunk);
+        // Newest first, in chunks a user action can get in between. A first
+        // sync of a large folder is many of them, so what has been fetched is
+        // kept across an interruption. Past this loop the sync runs on until
+        // the messages are stored: `NewMailArrived` below must go out exactly
+        // once for each of them.
+        let mut missing: Vec<Uid> = new_uids.iter().filter(|uid| !fetched_envelopes.contains_key(uid)).copied().collect();
+        missing.sort_by_key(|uid| std::cmp::Reverse(uid.0));
+        for chunk in missing.chunks(SYNC_ENVELOPE_CHUNK) {
+            if !interactive_commands.is_empty() {
+                return Ok(sync_state.interrupt(
+                    mailbox_id,
+                    InterruptedSync {
+                        full: !delta,
+                        baseline,
+                        uidvalidity,
+                        envelopes: fetched_envelopes,
+                        bodies: resumed_bodies,
+                    },
+                ));
             }
-            fetches
-        };
-        let mut new_messages: Vec<EmailSummary> = fetches.iter().filter_map(|f| summary_from_fetch(mailbox_id, f)).collect();
+            for uid_set in &uid_set_chunks(chunk) {
+                let fetches: Vec<_> = session.uid_fetch(uid_set, ENVELOPE_FETCH_ITEMS).await?.try_collect().await?;
+                fetched_envelopes.extend(fetches.iter().filter_map(|f| summary_from_fetch(mailbox_id, f)).map(|m| (m.uid, m)));
+            }
+        }
+        // An envelope kept from before an interruption has the flags of that
+        // time; this sync's flag fetch is newer.
+        for fetch in &flag_fetches {
+            if let Some(msg) = fetch.uid.and_then(|uid| fetched_envelopes.get_mut(&Uid(uid))) {
+                (msg.flags, msg.keywords) = flags_from_fetch(fetch);
+            }
+        }
+        let mut new_messages: Vec<EmailSummary> = new_uids.iter().filter_map(|uid| fetched_envelopes.remove(uid)).collect();
+        new_messages.sort_by_key(|m| m.uid);
 
         // A Sent folder is never supposed to carry unread mail, regardless of
         // which client (or which path - this app's own send, another
@@ -7571,13 +7924,15 @@ async fn sync_mailbox(
     // messages. A brand-new email is therefore cached (and its opening is
     // instant) one round trip after it appears, instead of whenever the
     // background prefetch pass happens to reach this folder. Bounded: only
-    // the newest `INLINE_BODY_FETCH_LIMIT`, only under the size cap, and
-    // skipped entirely when any user command is queued (the click wins; the
-    // message then fetches on demand). Best-effort like previews: a failure
+    // the newest `INLINE_BODY_FETCH_LIMIT`, only under the size cap, and in
+    // small chunks that a user action interrupts (the click wins; the rest are
+    // fetched when the sync resumes). Best-effort like previews: a failure
     // leaves the message uncached, never breaks the sync.
-    if !new_uids.is_empty() && interactive_commands.is_empty() {
+    let mut bodies_left: Vec<Uid> = Vec::new();
+    let body_uids: HashSet<Uid> = new_uids.iter().copied().chain(resumed_bodies).collect();
+    if !body_uids.is_empty() {
         // Newest first - the top of the list is what the user opens.
-        let mut candidates: Vec<(Uid, u32)> = messages.iter().filter(|m| new_uids.contains(&m.uid)).map(|m| (m.uid, m.size)).collect();
+        let mut candidates: Vec<(Uid, u32)> = messages.iter().filter(|m| body_uids.contains(&m.uid)).map(|m| (m.uid, m.size)).collect();
         candidates.sort_by_key(|(uid, _)| std::cmp::Reverse(uid.0));
         let inline_uids: Vec<Uid> = candidates
             .into_iter()
@@ -7585,14 +7940,18 @@ async fn sync_mailbox(
             .take(INLINE_BODY_FETCH_LIMIT)
             .map(|(uid, _)| uid)
             .collect();
-        if !inline_uids.is_empty() {
+        for (index, chunk) in inline_uids.chunks(SYNC_BODY_CHUNK).enumerate() {
+            if !interactive_commands.is_empty() {
+                bodies_left = inline_uids[index * SYNC_BODY_CHUNK..].to_vec();
+                break;
+            }
             let mut structures: HashMap<Uid, Vec<BodyPart>> = HashMap::new();
-            for msg in messages.iter().filter(|m| inline_uids.contains(&m.uid)) {
+            for msg in messages.iter().filter(|m| chunk.contains(&m.uid)) {
                 if let Some(parts) = &msg.structure {
                     structures.insert(msg.uid, parts.clone());
                 }
             }
-            match fetch_bodies_batch(cache, session, mailbox_id, uidvalidity, &inline_uids, &structures).await {
+            match fetch_bodies_batch(cache, session, mailbox_id, uidvalidity, chunk, &structures).await {
                 Ok(bodies) => {
                     let matcher = mention_matcher(cache);
                     let mut previews_from_bodies: HashMap<Uid, String> = HashMap::new();
@@ -7647,7 +8006,7 @@ async fn sync_mailbox(
                             .await;
                     }
                 }
-                Err(e) => tracing::warn!(?mailbox_id, count = inline_uids.len(), "inline body fetch for new messages failed: {e}"),
+                Err(e) => tracing::warn!(?mailbox_id, count = chunk.len(), "inline body fetch for new messages failed: {e}"),
             }
         }
     }
@@ -7658,13 +8017,16 @@ async fn sync_mailbox(
     // previews arrive a beat later rather than holding up first paint. New
     // uids whose bodies were fetched above already carry a derived preview,
     // so they're skipped here.
-    if let Err(e) = fetch_previews(session, mailbox_id, &messages, events, cache).await {
-        // Never propagated: this function's caller tears the connection down
-        // on `Err`, and a malformed message or a server that dislikes partial
-        // fetches must not cost the user their IMAP session over a cosmetic
-        // snippet.
-        tracing::warn!("preview fetch for {mailbox_id} failed: {e}");
-    }
+    let previews_done = fetch_previews(session, mailbox_id, &messages, events, cache, interactive_commands)
+        .await
+        .unwrap_or_else(|e| {
+            // Never propagated: this function's caller tears the connection down
+            // on `Err`, and a malformed message or a server that dislikes partial
+            // fetches must not cost the user their IMAP session over a cosmetic
+            // snippet.
+            tracing::warn!("preview fetch for {mailbox_id} failed: {e}");
+            true
+        });
 
     // The open folder's count fields, previously refreshed by a STATUS round
     // trip after the wake (`refresh_one_folder_count`), are computable from
@@ -7710,7 +8072,23 @@ async fn sync_mailbox(
             publish_folders(folders, account_id, cache, events).await;
         }
     }
-    Ok(())
+    // The message list is complete and stored by now; only bodies or previews
+    // can still be outstanding.
+    if !bodies_left.is_empty() || !previews_done {
+        let baseline = folders.iter().find(|f| f.id == *mailbox_id).and_then(|f| f.highest_modseq);
+        return Ok(sync_state.interrupt(
+            mailbox_id,
+            InterruptedSync {
+                full: false,
+                baseline,
+                uidvalidity,
+                envelopes: HashMap::new(),
+                bodies: bodies_left,
+            },
+        ));
+    }
+    sync_state.dirty.remove(mailbox_id);
+    Ok(SyncOutcome::Complete)
 }
 
 /// Which of a sync's genuinely-new messages (UIDs `sync_mailbox` didn't find
@@ -7875,16 +8253,20 @@ async fn emit_messages(mailbox_id: &MailboxId, uidvalidity: UidValidity, message
 ///
 /// A no-op (no round trip, no event) when every message already has a
 /// preview, which is the steady state once a mailbox has been synced once.
+///
+/// Stops early when a user action is waiting, publishing what it has so far,
+/// and returns whether it got through everything.
 async fn fetch_previews(
     session: &mut Session<SessionStream>,
     mailbox_id: &MailboxId,
     messages: &[EmailSummary],
     events: &async_channel::Sender<AccountEvent>,
     cache: &CacheHandle,
-) -> Result<()> {
+    interactive_commands: &async_channel::Receiver<AccountCommand>,
+) -> Result<bool> {
     let mut wanted: Vec<Uid> = messages.iter().filter(|m| m.preview.is_none()).map(|m| m.uid).collect();
     if wanted.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     // Newest first: the top of the list is what the user is looking at.
     wanted.sort_by_key(|uid| std::cmp::Reverse(uid.0));
@@ -7892,9 +8274,16 @@ async fn fetch_previews(
 
     let query = format!("(UID BODY.PEEK[]<0.{PREVIEW_FETCH_BYTES}>)");
     let mut fetches: Vec<_> = Vec::new();
-    for uid_set in &uid_set_chunks(&wanted) {
-        let chunk: Vec<_> = session.uid_fetch(uid_set, &query).await?.try_collect().await?;
-        fetches.extend(chunk);
+    let mut done = true;
+    for uids in wanted.chunks(PREVIEW_FETCH_CHUNK) {
+        if !interactive_commands.is_empty() {
+            done = false;
+            break;
+        }
+        for uid_set in &uid_set_chunks(uids) {
+            let chunk: Vec<_> = session.uid_fetch(uid_set, &query).await?.try_collect().await?;
+            fetches.extend(chunk);
+        }
     }
 
     // `@mentions` is derived from the same fetched bytes (M-25); the context
@@ -7913,7 +8302,7 @@ async fn fetch_previews(
         }
     }
     if previews.is_empty() && mentions.is_empty() {
-        return Ok(());
+        return Ok(done);
     }
 
     tracing::debug!(mailbox = %mailbox_id, previews = previews.len(), mentions = mentions.len(), "fetched message previews");
@@ -7935,7 +8324,7 @@ async fn fetch_previews(
             mentions,
         })
         .await;
-    Ok(())
+    Ok(done)
 }
 
 /// Fetches the full raw RFC 5322 message of `uid` in whatever mailbox is
@@ -8489,6 +8878,9 @@ async fn fetch_body_cached(
     }
     Ok(body)
 }
+
+#[cfg(test)]
+mod interrupt_tests;
 
 #[cfg(test)]
 mod tests {

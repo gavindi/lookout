@@ -2742,7 +2742,7 @@ pub(crate) fn forward_as_attachment(state: &Rc<RefCell<UiState>>, summary: &Emai
 /// request, asks the session for the whole raw message, and arms the same
 /// 60-second backstop as the other raw fetches. The composer opens once
 /// `AccountEvent::RawMessageFetched` lands.
-pub(crate) fn start_forward_as_attachment(state: &Rc<RefCell<UiState>>, summary: EmailSummary, cmd_tx: async_channel::Sender<AccountCommand>, account_id: Option<AccountId>) {
+pub(crate) fn start_forward_as_attachment(state: &Rc<RefCell<UiState>>, summary: EmailSummary, cmd_tx: lookout_mail::session::CommandSender, account_id: Option<AccountId>) {
     let Some(account) = mailbox_account_id(&summary.mailbox) else { return };
     let fetch_tx = state.borrow().accounts.get(&account).map(|h| h.interactive_cmd_tx.clone());
     let Some(fetch_tx) = fetch_tx else { return };
@@ -2862,9 +2862,9 @@ pub(crate) fn take_undo(state: &Rc<RefCell<UiState>>, id: u64) -> Option<UndoEnt
 /// since disconnected is silently dropped from its group rather than failing
 /// the whole batch. No messages (or every account disconnected) yields an
 /// empty `Vec`, which every caller treats as a no-op loop.
-pub(crate) fn command_targets_for(state: &Rc<RefCell<UiState>>, summaries: &[EmailSummary]) -> Vec<(async_channel::Sender<AccountCommand>, MailboxId, Vec<Uid>)> {
+pub(crate) fn command_targets_for(state: &Rc<RefCell<UiState>>, summaries: &[EmailSummary]) -> Vec<(lookout_mail::session::CommandSender, MailboxId, Vec<Uid>)> {
     let st = state.borrow();
-    let mut groups: HashMap<(AccountId, MailboxId), (async_channel::Sender<AccountCommand>, Vec<Uid>)> = HashMap::new();
+    let mut groups: HashMap<(AccountId, MailboxId), (lookout_mail::session::CommandSender, Vec<Uid>)> = HashMap::new();
     for summary in summaries {
         let Some(account_id) = mailbox_account_id(&summary.mailbox) else { continue };
         let Some(handle) = st.accounts.get(&account_id) else { continue };
@@ -2889,7 +2889,7 @@ pub(crate) fn command_targets_for(state: &Rc<RefCell<UiState>>, summaries: &[Ema
 pub(crate) fn selected_message_reply_context(
     message_list: &MessageListModel,
     state: &Rc<RefCell<UiState>>,
-) -> Option<(EmailSummary, Rc<EmailBody>, String, async_channel::Sender<AccountCommand>)> {
+) -> Option<(EmailSummary, Rc<EmailBody>, String, lookout_mail::session::CommandSender)> {
     let summary = message_list.selected_summary()?;
 
     let account_id = mailbox_account_id(&summary.mailbox)?;
@@ -2905,7 +2905,7 @@ pub(crate) fn selected_message_reply_context(
 /// parsed body, falling back to the body cache) so this stays independent of
 /// the LRU. `None` when the message's account isn't connected - the caller
 /// is then a silent no-op, same convention as `selected_message_reply_context`.
-pub(crate) fn reply_send_context(state: &Rc<RefCell<UiState>>, summary: &EmailSummary) -> Option<(String, async_channel::Sender<AccountCommand>)> {
+pub(crate) fn reply_send_context(state: &Rc<RefCell<UiState>>, summary: &EmailSummary) -> Option<(String, lookout_mail::session::CommandSender)> {
     let account_id = mailbox_account_id(&summary.mailbox)?;
     let st = state.borrow();
     let handle = st.accounts.get(&account_id)?;

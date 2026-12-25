@@ -169,6 +169,7 @@ async fn main() -> anyhow::Result<()> {
                     AccountEvent::FlaggedMessages { messages } => println!("flagged: {} message(s)", messages.len()),
                     AccountEvent::MailboxCreated { .. } | AccountEvent::MailboxRenamed { .. } | AccountEvent::MailboxDeleted { .. } => {}
                     AccountEvent::PreviewsFetched { .. } => {}
+                    AccountEvent::MailboxSyncAbandoned { mailbox } => println!("sync abandoned: {mailbox}"),
                     AccountEvent::MailboxSyncStarted { .. } => {}
                     AccountEvent::PrefetchStarted { .. } | AccountEvent::PrefetchFinished { .. } => {}
                     AccountEvent::NewMessages { .. } => {}
