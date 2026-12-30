@@ -9,10 +9,45 @@ that go with it.
 The work closes the last real Mail gap in `OUTLOOK_PARITY.md` §5.1 (**M-32**) and the matching
 Desktop row (§5.8 **X-03**). It is roadmap item **7.3**.
 
-**Status:** planned; nothing is implemented yet.
+**Status:** shipped in 0.9.325 (2026-12-15). M-32 and X-03 are ✅ in `OUTLOOK_PARITY.md`, whose
+**7.3 Attachment preview — substeps** section is the record of what was built. This file is the
+original plan, kept for its reasoning. The code differs from it in places; see
+[What shipped](#what-shipped). The file and line references under "Current state" describe the
+code before the work started.
 
-**Effort:** `M` for images + PDF + text (about one week). `L` if the optional LibreOffice
+**Effort (as estimated):** `M` for images + PDF + text (about one week). `L` if the optional LibreOffice
 conversion for Office documents is included.
+
+---
+
+## What shipped
+
+The code is in `source/crates/app/src/attachment_preview/`: `kind.rs` (classification),
+`dialog.rs` (the window), `poppler.rs` (PDF) and `office.rs` (LibreOffice).
+
+**Where it differs from this plan:**
+
+| Topic | Planned | Shipped |
+|---|---|---|
+| Window | One reusable `adw::Window` per Lookout window | A non-modal `adw::Window` per preview (an `adw::Dialog` until 0.9.328), with ◀ ▶ to step through the message's attachments |
+| PDF backend | Linked `poppler-rs` | poppler-glib loaded at runtime (`libloading`), so there is no build dependency; without it, PDFs open instead of previewing |
+| PDF layout | One page at a time, with zoom | All pages scroll at fit width and render when near the viewport, with a "Page x of N" label; no zoom |
+| Office | Only on a **Preview with LibreOffice** button, 30 s timeout, `--safe-mode` | Converts as soon as the preview opens, with a private profile and a 60 s timeout, no `--safe-mode`; the **Preview Office documents** setting (on by default) turns it off; not offered in Flatpak or Snap |
+| Text cap | 512 KB / 10,000 lines | 1 MiB |
+| Oversized or unsupported files | Status pages in the preview | Preview isn't offered for them in the menu, and a double click opens the file; stepping onto one with ◀ ▶ shows a status page |
+| Fetch ledger | One pending preview with a generation counter | `UiState::pending_previews`, one entry per open preview |
+| Conversation tiles | A separate ⋯ button on each tile | A click previews; right-click, the Menu key or Shift+F10 opens the menu |
+| Packaging | Poppler as a dependency | Recommended by the deb and rpm, bundled in the Snap and Flatpak manifests |
+
+**Not built:**
+
+- File-type icons and the tile layout in the reading pane; rows keep the generic attachment icon
+  (UX-34, roadmap U.5).
+- PDF zoom.
+- Detecting binary content in a file declared as text.
+- Privacy tagging: nothing in `attachment_preview/` uses the `privacy` helpers, so images and PDF
+  pages are not marked for blurring.
+- Refreshed screenshots.
 
 ---
 
@@ -58,7 +93,7 @@ conversion for Office documents is included.
 
 ---
 
-## Current state
+## Current state (before the work)
 
 ### Reading pane and message window
 
@@ -313,7 +348,10 @@ Suggested caps:
 
 ---
 
-## Proposed decisions (to confirm before M-32.1)
+## Proposed decisions
+
+Settled as: a separate window; Poppler loaded at runtime (neither option in 2); Office included;
+click-to-preview with the menu on right-click.
 
 1. **Preview surface.** A reusable separate `adw::Window` (recommended) versus a page inside the
    reading pane. The separate window works from the reading pane, a popped-out message and a
@@ -335,7 +373,9 @@ Sizes: `S` under a day, `M` a few days, `L` a week or more.
 
 ## Task breakdown
 
-### [ ] M-32.1 — Preview classification and tile model (`S`)
+### [x] M-32.1 — Preview classification and tile model (`S`)
+
+**Outcome:** Shipped as `attachment_preview/kind.rs`.
 
 Files: new `source/crates/app/src/attachment_preview.rs`; `source/crates/app/src/main.rs`.
 
@@ -355,7 +395,9 @@ Tests:
 - `text/html` is Text, `message/rfc822` is Unsupported;
 - size caps and text truncation boundaries.
 
-### [ ] M-32.2 — Text decoding helper (`S`)
+### [x] M-32.2 — Text decoding helper (`S`)
+
+**Outcome:** Shipped as `lookout_mail::body::decode_text_attachment`, without the binary check.
 
 Files: `source/crates/mail/src/body.rs`.
 
@@ -375,7 +417,9 @@ Tests:
 - empty bytes and binary bytes;
 - HTML source comes back as source text.
 
-### [ ] M-32.3 — Preview window shell (`M`)
+### [x] M-32.3 — Preview window shell (`M`)
+
+**Outcome:** Shipped as `attachment_preview/dialog.rs`, without the privacy classes.
 
 Files: new `source/crates/app/src/attachment_preview.rs`;
 `source/crates/app/src/window/state.rs`; `source/crates/app/src/window.rs`;
@@ -405,7 +449,9 @@ Tests:
 - window state replacement and generation invalidation;
 - GTK smoke test for the stack and close cleanup, skipped unless `gtk_test::gtk_ready()`.
 
-### [ ] M-32.4 — Preview fetch plumbing (`S`)
+### [x] M-32.4 — Preview fetch plumbing (`S`)
+
+**Outcome:** Shipped as `start_preview_fetch` and `resolve_preview_fetch` in `window/attachments.rs`.
 
 Files: `source/crates/app/src/window/state.rs`;
 `source/crates/app/src/window/connect.rs`;
@@ -431,7 +477,10 @@ Tests:
 - a closed preview drops the pending request;
 - the existing strip action and batch paths still work.
 
-### [ ] M-32.5 — Reading-pane and message-window tiles (`S`)
+### [x] M-32.5 — Reading-pane and message-window tiles (`S`)
+
+**Outcome:** Preview on click and in the menu shipped; the tile restyle and file-type icons did not
+(UX-34, U.5).
 
 Files: `source/crates/app/src/window/attachments.rs`;
 `source/data/styles/message-list.css` (or `attachment-preview.css`);
@@ -455,7 +504,9 @@ Tests:
 - existing attachment tests continue to pass;
 - a GTK test for the tile click, if feasible.
 
-### [ ] M-32.6 — Conversation-card tiles (`S`)
+### [x] M-32.6 — Conversation-card tiles (`S`)
+
+**Outcome:** Shipped, with the menu on right-click instead of a ⋯ button.
 
 Files: `source/crates/app/src/conversation_view.rs`;
 `source/crates/app/src/conversation_view.js`;
@@ -476,7 +527,9 @@ Tests:
 - `card_extras_html` contains the preview and menu buttons and escapes the filename;
 - the existing conversation-view tests still pass.
 
-### [ ] M-32.7 — PDF preview (`M`)
+### [x] M-32.7 — PDF preview (`M`)
+
+**Outcome:** Shipped as `attachment_preview/poppler.rs`, without zoom.
 
 Files: new `source/crates/app/src/pdf_preview.rs`;
 `source/crates/app/Cargo.toml`; packaging files below.
@@ -501,7 +554,9 @@ Tests:
 - a malformed PDF returns an error rather than panicking;
 - the generation guard drops stale results.
 
-### [ ] M-32.8 — Office preview (`M`, optional)
+### [x] M-32.8 — Office preview (`M`, optional)
+
+**Outcome:** Shipped as `attachment_preview/office.rs`.
 
 Files: new `source/crates/app/src/office_preview.rs`;
 `source/crates/app/src/attachment_preview.rs`.
@@ -523,7 +578,9 @@ Tests:
 - fake converter success/failure/timeout;
 - no real LibreOffice invocation in CI.
 
-### [ ] M-32.9 — Close-out (`S`)
+### [x] M-32.9 — Close-out (`S`)
+
+**Outcome:** Closed in 0.9.325, except the screenshots.
 
 Files: `OUTLOOK_PARITY.md`, `SCAFFOLD.md`, `CHANGELOG.md`, packaging/version files, screenshots.
 
@@ -558,7 +615,8 @@ Files: `OUTLOOK_PARITY.md`, `SCAFFOLD.md`, `CHANGELOG.md`, packaging/version fil
 
 ## Build, packaging and CI changes
 
-These apply only if the linked Poppler option is chosen (recommended).
+**Not used as written:** Poppler is loaded at runtime, so none of the `-dev` packages or the
+`poppler-rs` dependency below were added. See [What shipped](#what-shipped) for the packaging.
 
 ### Rust and local build
 
@@ -701,6 +759,8 @@ Manual checks:
 ---
 
 ## Open questions
+
+All settled by the shipped version, except the tile grid, which stays with UX-34 / U.5.
 
 - Confirm the PDF backend before M-32.7: linked `poppler-rs` or `pdftoppm`/`pdfinfo`.
 - Confirm whether Office conversion ships in M-32 or as a follow-up. The parity row permits

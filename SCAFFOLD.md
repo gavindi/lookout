@@ -275,9 +275,12 @@ IMAP directly, only sends commands and reacts to events.
 - lifecycle: `SetPrefetchPolicy`, `Shutdown`.
 
 Two command channels feed one actor: a background one and an `interactive_commands` one — the
-latter carries user-facing fetches (`FetchBody`/`FetchAttachment`/`FetchRawMessage`) and is
-drained *first* on every wake, so a click never queues behind a sync/search/move already in
-flight.
+latter carries everything the user just did and is waiting on (fetches, folder switches, moves,
+deletes, flag changes, folder edits, snooze) and is drained *first* on every wake.
+`AccountHandle::cmd_tx` is a `CommandSender` that picks the channel by
+`AccountCommand::is_user_action`. Sending, drafts and searches stay on the background channel. A
+running `sync_mailbox` works in small requests and stops between them when a user action is
+waiting, then resumes once the queues are empty; a request already sent can't be recalled.
 
 **`AccountEvent`** — the enum is likewise authoritative; its groups are:
 - connection, folders and message snapshots: `ConnectionStateChanged`, `FoldersUpdated`,
@@ -823,7 +826,8 @@ per-domain state blobs rather than one giant struct.
   `pending_optimistic_flag_changes` (read/unread), `pending_optimistic_pinned_changes`;
   `CalendarUiState` has the equivalent `pending_calendar_moves`.
 - **Reading-pane/body-fetch pipeline**: `pending_body_request`, `pending_attachment`,
-  `pending_attachment_batch`, `pending_raw_message`, `pending_cid` (inline image fetches),
+  `pending_attachment_batch`, `pending_previews` (one per open attachment preview, matched on the
+  preview still being alive rather than on the visible message), `pending_raw_message`, `pending_cid` (inline image fetches),
   `body_cache` (bounded LRU), `rendered_message`/`rendered_conversation` (identity of what is
   on-screen), plus banner state for List-Unsubscribe, iMIP invitations, read receipts, snooze and
   follow-up flags.
@@ -991,20 +995,22 @@ renders. Reply/forward composes place the caret at the top of that gap on open �
 JS snippet (`Range`/`Selection`, folded into the signature-insert script when a default signature
 is also being appended, so the two don't race over the selection) collapsing the caret to
 document-start for the rich WebView — both gated on the prefill actually carrying a non-empty
-body. Draft autosave runs every 5s, diffing against a snapshot and appending via
+body. Draft autosave ticks every 30s and saves only when something changed since the last snapshot
+(Close, Send and schedule send flush at once), appending via
 `AccountCommand::SaveDraft` keyed by a stable per-session Message-ID; Send first issues
 `DeleteDraft` (same command channel, so ordering holds) before sending.
 
-To/Cc/Bcc are removable-pill/`FlowBox` chip fields (`RecipientEntry::new`), shared with the
-calendar event editor's attendee field and the iMIP reply composer. A contact list picked from the
+To/Cc/Bcc are removable-pill/`FlowBox` chip fields, each on one underlined line
+(`RecipientEntry::new_inline`); the calendar event editor's attendee field and the meeting-forward
+dialog use the stacked layout (`RecipientEntry::new`). A contact list picked from the
 address book renders as one expandable list chip (P-05); removing a chip removes that recipient.
 The separate `RecipientEntry::new_plain` single-line mode is retained for tests and compatibility,
 but compose no longer uses it. A "To" button leads the row, doubling as the field's label, and
 opens **`contact_picker::show_contact_picker`** — a modal, searchable checkbox multi-select over
 every connected account's contacts (`ContactsAccountSnapshot::suggestions`, the same field
 autocomplete already uses; that field and `contacts_view::dedupe_addresses` are `pub(crate)` so the
-picker can reuse them), whose "Add" button inserts every checked address. Cc/Bcc keep their own
-smaller reveal-link buttons, trailing on the right of the To line.
+picker can reuse them), whose "Add" button inserts every checked address. Small **Cc** and **Bcc**
+links at the right end of the To line reveal those lines, each led by its own picker button.
 
 **`contacts_view.rs`** / **`contacts_editor.rs`** — contact account discovery + per-account
 `sync_contacts_account` poll loop, a left category tree (`ContactsBucketKind`:
@@ -1078,12 +1084,17 @@ debounce/prefix caching; `file_page.rs` — the File Backstage page and its embe
 `compose.rs`), modeled on `identities.rs::show_manage_dialog`'s dialog skeleton; `reminders.rs` —
 VALARM-driven desktop notifications, fire/snooze state in `ui_state_db`; `recipient_entry.rs` —
 composer/attendee chip fields, with a plain-line mode retained for compatibility;
+`attachment_preview/` — the in-app attachment preview (item 7.3), an `adw::Window` of its own:
+`kind.rs` classifies a part, `dialog.rs` is the window, `poppler.rs` loads poppler-glib at runtime
+(`dlopen`, so it is never a build dependency) and renders PDF pages on a thread per document, and
+`office.rs` converts Office files to PDF with LibreOffice where it is installed and unsandboxed;
 `signatures.rs`/`identities.rs`/`templates.rs` — Config editors writing through to `AppConfig`;
 `categories.rs` — client-side category definitions (a `settings.json` list), applied server-side
 as IMAP keywords and Graph `masterCategories`; `trusted_senders.rs` — remote-content trust dialog;
 `task_editor.rs`/`tasks_view.rs` — VTODO editor, smart lists and grouped list;
 `other_accounts.rs` — manual IMAP/SMTP account management, keyring-backed; `theme.rs` — bundled
-named-color CSS theming; `background_image.rs` — window-background image persistence;
+named-color CSS theming, which also sets libadwaita's light/dark scheme (System, the default,
+follows the desktop live); `background_image.rs` — window-background image persistence;
 `shortcuts.rs` — keyboard shortcuts matched by physical keycode (layout-independent);
 `context_menu.rs` — the shared context-menu builder (item 0.5): a declarative `MenuDescription`
 compiled to a `gio::Menu` plus a `SimpleActionGroup` routed through one dispatch closure, used by
@@ -1111,7 +1122,7 @@ Ctrl+Z (`ACTION_UNDO`); entries expire with their toast and are capped by `MAX_U
 | `lookout_dav::{CalendarCache,ContactsCache}` | `~/.cache/lookout/{calendar,contacts}/<account>.sqlite3` | Synced CalDAV/CardDAV data, tasks and the derived `event_search` index | Yes — disposable, re-fetchable |
 | `ui_state_db.rs` | `~/.cache/lookout/ui-state.sqlite` | Starred contacts, reminder fire/snooze state, local tasks, trusted and blocked senders, ignored threads, folder expansion/preferences, recent folders/searches and the My Day pin set | **No** — UI-concern state, not re-fetchable from a server |
 | `app_config.rs` | `~/.config/lookout/settings.json` | Structured config: identities, signatures and defaults, templates, rules, Quick Steps, saved searches, categories, automatic replies, folder-role overrides, webcal/other/shared accounts, shared calendars, calendar groups/hidden calendars, local task lists, directory opt-ins and LDAP directories, Graph-mail opt-in | No — user configuration |
-| `settings.rs` | GSettings (`io.github.gavindi.Lookout` schema) | The schema's scalar/list preferences (86 keys at the time of writing): theme, layout, sort, prefetch tuning, ribbon, icon and feature toggles | No — user configuration |
+| `settings.rs` | GSettings (`io.github.gavindi.Lookout` schema) | The schema's scalar/list preferences (91 keys at the time of writing): theme, layout, sort, prefetch tuning, ribbon, icon and feature toggles | No — user configuration |
 
 This is the clearest architectural line in the app: a *cache* is disposable and always
 re-derivable from a live server round trip; *state* (`ui_state_db`) and *config*
