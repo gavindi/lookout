@@ -14,6 +14,7 @@ use lookout_mail::session::{AccountCommand, DraftReplace};
 use lookout_mail::{new_message_id, Attachment, ComposedMessage, InlineImage};
 use webkit::prelude::*;
 
+use crate::format_toolbar::{self, FormatControls, InsertControls};
 use crate::recipient_entry::{RecipientEntry, Suggestion, SuggestionSource};
 use crate::util::escape_html;
 
@@ -701,10 +702,9 @@ fn table_html(rows: u32, cols: u32) -> String {
 
 /// Reads the editor's content back out of the WebView with one
 /// `evaluate_javascript` round trip, returning the normalized HTML and the
-/// plain-text rendering. WebKit's `FontSize`/`ForeColor` editing commands
-/// wrap their selection in `<font>` elements; the script rewrites those into
-/// styled spans so the outgoing HTML is clean instead of full of obsolete
-/// tags. Returns `None` if the evaluation fails (e.g. the document hasn't
+/// plain-text rendering. The page script (`read` in `compose_editor.js`)
+/// works on a copy, in which it rewrites `<font>` elements into styled spans
+/// and inline images into `cid:` references. Returns `None` if the evaluation fails (e.g. the document hasn't
 /// finished loading), so callers can fall back to a known-good body rather
 /// than dropping the message.
 ///
@@ -724,47 +724,10 @@ pub(crate) struct EditorContent {
 }
 
 pub(crate) async fn read_content(web_view: &webkit::WebView) -> Option<EditorContent> {
-    const READ_SCRIPT: &str = r#"(
-        function () {
-            document.querySelectorAll('font').forEach(function (el) {
-                var span = document.createElement('span');
-                var size = el.getAttribute('size');
-                var color = el.getAttribute('color');
-                if (size) {
-                    var pt = size <= 1 ? 8 : size == 2 ? 10 : size == 3 ? 12 : size == 4 ? 14 : size == 5 ? 18 : size == 6 ? 24 : 36;
-                    span.style.fontSize = pt + 'pt';
-                }
-                if (color) {
-                    span.style.color = color;
-                }
-                while (el.firstChild) {
-                    span.appendChild(el.firstChild);
-                }
-                el.parentNode.replaceChild(span, el);
-            });
-            // Inline images are held as `data:` URIs while composing (the
-            // compose WebView has no `cid:` scheme handler, unlike the
-            // reading pane's, so rewriting a *live* `data:` <img> to `cid:`
-            // would make it vanish from the editor). Extraction therefore
-            // runs on a clone, never the live document.
-            var clone = document.body.cloneNode(true);
-            var images = [];
-            var seen = {};
-            clone.querySelectorAll('img[src^="data:"]').forEach(function (img) {
-                var m = /^data:([^;,]+)(;base64)?,(.*)$/s.exec(img.getAttribute('src'));
-                if (!m || !m[2]) return;
-                var contentType = m[1], data = m[3];
-                var hash = 0;
-                for (var i = 0; i < data.length; i++) { hash = ((hash << 5) - hash + data.charCodeAt(i)) | 0; }
-                var cid = 'img-' + Math.abs(hash) + '@lookout.local';
-                if (!seen[cid]) { seen[cid] = true; images.push({ cid: cid, contentType: contentType, data: data }); }
-                img.setAttribute('src', 'cid:' + cid);
-            });
-            return JSON.stringify({ html: clone.innerHTML, text: document.body.innerText, images: images });
-        }
-    )()"#;
-
-    let value = web_view.evaluate_javascript_future(READ_SCRIPT, None, None).await.ok()?;
+    let value = web_view
+        .evaluate_javascript_future("lookoutEditor.read()", Some(format_toolbar::SCRIPT_WORLD), None)
+        .await
+        .ok()?;
     let parsed: serde_json::Value = serde_json::from_str(&value.to_string()).ok()?;
     let html = parsed.get("html").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let text = parsed.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -783,94 +746,6 @@ pub(crate) async fn read_content(web_view: &webkit::WebView) -> Option<EditorCon
         })
         .unwrap_or_default();
     Some(EditorContent { html, text, images })
-}
-
-/// Adds a toolbar button that fires a plain WebKit editing command (bold,
-/// italic, list, ...) on click. Built exactly like the main window's ribbon
-/// command-toolbar buttons (`gtk::Button::from_icon_name` + tooltip), so the
-/// rich-text icons carry the same background and dimensions as the ribbon
-/// bar's default icons wherever the toolbar lives.
-fn toolbar_command_button(icon_name: &str, tooltip: &str, command: &'static str, web_view: &Rc<webkit::WebView>) -> gtk::Button {
-    let button = gtk::Button::from_icon_name(icon_name);
-    button.set_tooltip_text(Some(tooltip));
-    let web_view = web_view.clone();
-    button.connect_clicked(move |_| web_view.execute_editing_command(command));
-    button
-}
-
-/// The rich editor's formatting controls, each already wired to its WebView.
-/// The composer dresses them as ribbon buttons; the signature and template
-/// editors lay them out as one compact row ([`FormatControls::strip`]).
-pub(crate) struct FormatControls {
-    pub bold: gtk::Button,
-    pub italic: gtk::Button,
-    pub underline: gtk::Button,
-    pub strikethrough: gtk::Button,
-    pub bullets: gtk::Button,
-    pub numbering: gtk::Button,
-    pub font_size: gtk::DropDown,
-    pub color: gtk::ColorDialogButton,
-    pub link: gtk::Button,
-    pub emoji: gtk::MenuButton,
-    pub align_left: gtk::Button,
-    pub align_center: gtk::Button,
-    pub align_right: gtk::Button,
-    pub justify: gtk::Button,
-    pub indent: gtk::Button,
-    pub outdent: gtk::Button,
-    pub horizontal_rule: gtk::Button,
-    pub clear_formatting: gtk::Button,
-    pub font_family: gtk::DropDown,
-    pub table: gtk::Button,
-    pub image: gtk::Button,
-}
-
-impl FormatControls {
-    fn all(&self) -> [&gtk::Widget; 21] {
-        [
-            self.bold.upcast_ref(),
-            self.italic.upcast_ref(),
-            self.underline.upcast_ref(),
-            self.strikethrough.upcast_ref(),
-            self.bullets.upcast_ref(),
-            self.numbering.upcast_ref(),
-            self.font_size.upcast_ref(),
-            self.color.upcast_ref(),
-            self.link.upcast_ref(),
-            self.emoji.upcast_ref(),
-            self.align_left.upcast_ref(),
-            self.align_center.upcast_ref(),
-            self.align_right.upcast_ref(),
-            self.justify.upcast_ref(),
-            self.indent.upcast_ref(),
-            self.outdent.upcast_ref(),
-            self.horizontal_rule.upcast_ref(),
-            self.clear_formatting.upcast_ref(),
-            self.font_family.upcast_ref(),
-            self.table.upcast_ref(),
-            self.image.upcast_ref(),
-        ]
-    }
-
-    /// The controls as one compact row of glyphs, parted into runs.
-    pub(crate) fn strip(&self) -> gtk::Box {
-        let strip = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(4).build();
-        for (index, widget) in self.all().into_iter().enumerate() {
-            // Before the lists and before the alignments.
-            if index == 4 || index == 10 {
-                strip.append(&gtk::Separator::builder().orientation(gtk::Orientation::Vertical).build());
-            }
-            strip.append(widget);
-        }
-        strip
-    }
-
-    /// Enable or disable every control (they only act on the rich editor).
-    pub(crate) fn set_sensitive(&self, sensitive: bool) {
-        for widget in self.all() {
-            widget.set_sensitive(sensitive);
-        }
-    }
 }
 
 /// Splits a recipient field's flattened text back into addresses.
@@ -1293,7 +1168,15 @@ pub(crate) fn build_rich_editor(initial_html: String) -> (Rc<webkit::WebView>, F
         .enable_javascript(true)
         .hardware_acceleration_policy(webkit::HardwareAccelerationPolicy::Never)
         .build();
-    let web_view = Rc::new(webkit::WebView::builder().editable(true).settings(&settings).web_context(&compose_web_context()).build());
+    let content_manager = format_toolbar::content_manager();
+    let web_view = Rc::new(
+        webkit::WebView::builder()
+            .editable(true)
+            .settings(&settings)
+            .web_context(&compose_web_context())
+            .user_content_manager(&content_manager)
+            .build(),
+    );
     // A transparent canvas, so the pane's own (possibly translucent)
     // background shows through instead of WebKit's default white.
     web_view.set_background_color(&gtk::gdk::RGBA::new(0.0, 0.0, 0.0, 0.0));
@@ -1355,84 +1238,11 @@ pub(crate) fn build_rich_editor(initial_html: String) -> (Rc<webkit::WebView>, F
         });
     }
 
-    // A pasted image becomes an inline `data:` <img> (extracted back out to
-    // a `cid:` attachment at read time - see `read_content`). WebKitGTK's
-    // default paste behavior for clipboard image data in a contenteditable
-    // document isn't relied on here - this listener owns the whole path
-    // explicitly, guarded so a second `load_html` (this composer never
-    // re-loads, but this stays safe if that ever changes) doesn't double up.
-    // Drag-and-drop image insertion is out of scope: dropping is prevented
-    // outright rather than left to an unverified WebKit default (which could
-    // otherwise navigate the frame to a dropped file).
-    {
-        let web_view = web_view.clone();
-        web_view.connect_load_changed(move |view, event| {
-            if event != webkit::LoadEvent::Finished {
-                return;
-            }
+    web_view.connect_load_changed(|view, event| {
+        if event == webkit::LoadEvent::Finished {
             sync_dark_view(view);
-            const PASTE_SCRIPT: &str = r#"(function () {
-                if (window.__lookoutPasteHandlerInstalled) return;
-                window.__lookoutPasteHandlerInstalled = true;
-                document.body.addEventListener('paste', function (e) {
-                    var items = e.clipboardData && e.clipboardData.items;
-                    if (!items) return;
-                    for (var i = 0; i < items.length; i++) {
-                        if (items[i].type.indexOf('image/') !== 0) continue;
-                        e.preventDefault();
-                        var file = items[i].getAsFile();
-                        var reader = new FileReader();
-                        reader.onload = function () {
-                            document.execCommand('insertHTML', false, '<img src="' + reader.result + '" alt="">');
-                        };
-                        reader.readAsDataURL(file);
-                        return;
-                    }
-                });
-                document.body.addEventListener('dragover', function (e) { e.preventDefault(); });
-                document.body.addEventListener('drop', function (e) { e.preventDefault(); });
-            })()"#;
-            let view = view.clone();
-            glib::spawn_future_local(async move {
-                let _ = view.evaluate_javascript_future(PASTE_SCRIPT, None, None).await;
-            });
-        });
-    }
-
-    let bold = toolbar_command_button("format-text-bold-symbolic", "Bold", "Bold", &web_view);
-    let italic = toolbar_command_button("format-text-italic-symbolic", "Italic", "Italic", &web_view);
-    let underline = toolbar_command_button("format-text-underline-symbolic", "Underline", "Underline", &web_view);
-    let strikethrough = toolbar_command_button("format-text-strikethrough-symbolic", "Strikethrough", "StrikeThrough", &web_view);
-    let bullets = toolbar_command_button("list-bullet-symbolic", "Bulleted list", "InsertUnorderedList", &web_view);
-    let numbering = toolbar_command_button("list-number-symbolic", "Numbered list", "InsertOrderedList", &web_view);
-
-    let font_sizes = gtk::StringList::new(&["Small", "Normal", "Large", "Huge"]);
-    let font_size_args = ["2", "3", "5", "7"];
-    let font_size = gtk::DropDown::builder().model(&font_sizes).selected(1).tooltip_text("Font size").build();
-    {
-        let web_view = web_view.clone();
-        font_size.connect_selected_notify(move |dropdown| {
-            if let Some(arg) = font_size_args.get(dropdown.selected() as usize) {
-                web_view.execute_editing_command_with_argument("FontSize", arg);
-            }
-        });
-    }
-
-    let color_dialog = gtk::ColorDialog::new();
-    let color_button = gtk::ColorDialogButton::builder().dialog(&color_dialog).tooltip_text("Text color").build();
-    {
-        let web_view = web_view.clone();
-        color_button.connect_rgba_notify(move |button| {
-            let rgba = button.rgba();
-            let hex = format!(
-                "#{:02x}{:02x}{:02x}",
-                (rgba.red() * 255.0).round() as u8,
-                (rgba.green() * 255.0).round() as u8,
-                (rgba.blue() * 255.0).round() as u8
-            );
-            web_view.execute_editing_command_with_argument("ForeColor", &hex);
-        });
-    }
+        }
+    });
 
     let link_entry = gtk::Entry::builder().placeholder_text("https://example.com").build();
     let link_dialog = adw::AlertDialog::builder()
@@ -1476,24 +1286,13 @@ pub(crate) fn build_rich_editor(initial_html: String) -> (Rc<webkit::WebView>, F
     }
     emoji_button.set_popover(Some(&emoji_chooser));
 
-    let align_left = toolbar_command_button("format-justify-left-symbolic", "Align left", "JustifyLeft", &web_view);
-    let align_center = toolbar_command_button("format-justify-center-symbolic", "Center", "JustifyCenter", &web_view);
-    let align_right = toolbar_command_button("format-justify-right-symbolic", "Align right", "JustifyRight", &web_view);
-    let justify = toolbar_command_button("format-justify-fill-symbolic", "Justify", "JustifyFull", &web_view);
-    let indent = toolbar_command_button("format-indent-more-symbolic", "Indent", "Indent", &web_view);
-    let outdent = toolbar_command_button("format-indent-less-symbolic", "Outdent", "Outdent", &web_view);
-    let horizontal_rule = toolbar_command_button("insert-hr-symbolic", "Horizontal rule", "InsertHorizontalRule", &web_view);
-    let clear_formatting = toolbar_command_button("edit-clear-all-symbolic", "Remove formatting", "RemoveFormat", &web_view);
-
-    let font_families = gtk::StringList::new(&["Sans-serif", "Serif", "Monospace", "Cursive"]);
-    let font_family_args = ["sans-serif", "serif", "monospace", "cursive"];
-    let font_family = gtk::DropDown::builder().model(&font_families).selected(0).tooltip_text("Font family").build();
+    let horizontal_rule = gtk::Button::from_icon_name("insert-hr-symbolic");
+    horizontal_rule.set_tooltip_text(Some("Horizontal rule"));
     {
         let web_view = web_view.clone();
-        font_family.connect_selected_notify(move |dropdown| {
-            if let Some(arg) = font_family_args.get(dropdown.selected() as usize) {
-                web_view.execute_editing_command_with_argument("FontName", arg);
-            }
+        horizontal_rule.connect_clicked(move |_| {
+            web_view.execute_editing_command("InsertHorizontalRule");
+            web_view.grab_focus();
         });
     }
 
@@ -1589,29 +1388,14 @@ pub(crate) fn build_rich_editor(initial_html: String) -> (Rc<webkit::WebView>, F
             });
         });
     }
-    let controls = FormatControls {
-        bold,
-        italic,
-        underline,
-        strikethrough,
-        bullets,
-        numbering,
-        font_size,
-        color: color_button,
+    let insert = InsertControls {
         link: link_button,
         emoji: emoji_button,
-        align_left,
-        align_center,
-        align_right,
-        justify,
-        indent,
-        outdent,
         horizontal_rule,
-        clear_formatting,
-        font_family,
         table: table_button,
         image: insert_image_button,
     };
+    let controls = format_toolbar::build(&web_view, &content_manager, insert);
     (web_view, controls)
 }
 
@@ -2552,34 +2336,55 @@ pub fn build_compose_view(
         group.button(&ribbon_send_button, "mail-send-symbolic", "Send");
     });
     let format = &format_controls;
+    // Outlook's three formatting groups, each in two rows of icons.
+    editor_band.group("Clipboard", |group| {
+        group.two_rows();
+        group.small_split(&format.paste, "edit-paste-symbolic", "Paste");
+        group.small_button(&format.cut, "edit-cut-symbolic", "Cut");
+        group.small_button(&format.copy, "edit-copy-symbolic", "Copy");
+        group.next_row();
+        group.small_toggle(&format.painter, "format-painter-symbolic", "Format Painter");
+        group.small_button(&format.undo, "edit-undo-symbolic", "Undo");
+        group.small_button(&format.redo, "edit-redo-symbolic", "Redo");
+    });
     editor_band.group("Basic Text", |group| {
-        group.plain();
-        group.widget(&format.font_family);
-        group.widget(&format.font_size);
-        group.widget(&format.color);
-        group.small_button(&format.bold, "format-text-bold-symbolic", "Bold");
-        group.small_button(&format.italic, "format-text-italic-symbolic", "Italic");
-        group.small_button(&format.underline, "format-text-underline-symbolic", "Underline");
-        group.small_button(&format.strikethrough, "format-text-strikethrough-symbolic", "Strikethrough");
-        group.small_button(&format.bullets, "list-bullet-symbolic", "Bullets");
-        group.small_button(&format.numbering, "list-number-symbolic", "Numbering");
+        group.two_rows();
+        group.widget(format.font_family());
+        group.widget(format.font_size());
+        group.small_menu(&format.change_case, "format-text-case-symbolic", "Change Case");
+        group.small_button(&format.clear_formatting, "edit-clear-all-symbolic", "Clear Formatting");
+        group.next_row();
+        group.small_toggle(&format.bold, "format-text-bold-symbolic", "Bold");
+        group.small_toggle(&format.italic, "format-text-italic-symbolic", "Italic");
+        group.small_toggle(&format.underline, "format-text-underline-symbolic", "Underline");
+        group.small_toggle(&format.strikethrough, "format-text-strikethrough-symbolic", "Strikethrough");
+        group.small_split(&format.highlight, "format-text-highlight-symbolic", "Highlight Colour");
+        group.small_split(&format.color, "format-text-color-symbolic", "Font Colour");
+        group.small_toggle(&format.subscript, "format-text-subscript-symbolic", "Subscript");
+        group.small_toggle(&format.superscript, "format-text-superscript-symbolic", "Superscript");
+    });
+    editor_band.group("Paragraph", |group| {
+        group.two_rows();
+        group.small_toggle(&format.bullets, "view-list-bullet-symbolic", "Bullets");
+        group.small_toggle(&format.numbering, "view-list-ordered-symbolic", "Numbering");
         group.small_button(&format.outdent, "format-indent-less-symbolic", "Decrease Indent");
         group.small_button(&format.indent, "format-indent-more-symbolic", "Increase Indent");
-        group.small_button(&format.clear_formatting, "edit-clear-all-symbolic", "Clear Formatting");
-        group.small_button(&format.align_left, "format-justify-left-symbolic", "Align Left");
-        group.small_button(&format.align_center, "format-justify-center-symbolic", "Center");
-        group.small_button(&format.align_right, "format-justify-right-symbolic", "Align Right");
-        group.small_button(&format.justify, "format-justify-fill-symbolic", "Justify");
+        group.small_menu(&format.styles, "format-text-styles-symbolic", "Styles");
+        group.next_row();
+        group.small_toggle(&format.quote, "format-quote-symbolic", "Quote");
+        format.set_alignment_icon(group.small_menu(&format.alignment, "format-justify-left-symbolic", "Alignment"));
+        group.small_menu(&format.line_spacing, "format-line-spacing-symbolic", "Line Spacing");
+        group.small_menu(&format.direction, "format-text-direction-ltr-symbolic", "Text Direction");
     });
     editor_band.group("Include", |group| {
         group.button(&attach_button, "mail-attachment-symbolic", "Attach Files");
         group.menu(&signature_button, "signature-1", "Signature");
         group.menu(&templates_button, "edit-copy-symbolic", "Templates");
-        group.small_button(&format.link, "insert-link-symbolic", "Link");
-        group.small_button(&format.table, "view-grid-symbolic", "Table");
-        group.small_button(&format.image, "insert-image-symbolic", "Picture");
-        group.small_menu(&format.emoji, "face-smile-symbolic", "Emoji");
-        group.small_button(&format.horizontal_rule, "insert-hr-symbolic", "Horizontal Line");
+        group.small_button(&format.insert.link, "insert-link-symbolic", "Link");
+        group.small_button(&format.insert.table, "view-grid-symbolic", "Table");
+        group.small_button(&format.insert.image, "insert-image-symbolic", "Picture");
+        group.small_menu(&format.insert.emoji, "face-smile-symbolic", "Emoji");
+        group.small_button(&format.insert.horizontal_rule, "insert-hr-symbolic", "Horizontal Line");
     });
     editor_band.group("Options", |group| {
         group.small_toggle(&high_importance_toggle, "emblem-important-symbolic", "High Importance");

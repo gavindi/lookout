@@ -38,6 +38,7 @@ mod evolution_import;
 mod folder_menu;
 mod folder_tree;
 mod follow_up;
+mod format_toolbar;
 mod goa_calendar_credentials;
 mod goa_credentials;
 mod google_tasks;

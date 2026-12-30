@@ -1000,6 +1000,17 @@ body. Draft autosave ticks every 30s and saves only when something changed since
 `AccountCommand::SaveDraft` keyed by a stable per-session Message-ID; Send first issues
 `DeleteDraft` (same command channel, so ordering holds) before sending.
 
+**`format_toolbar.rs`** and **`compose_editor.js`** — the rich editor's formatting (C-01), shared by
+the composer, signature and template editors. `format_toolbar::build` makes the controls; the
+composer dresses them as three two-row ribbon groups, the dialogs use `FormatControls::strip`. The
+script runs in its own world (`SCRIPT_WORLD`) and holds everything that touches the page: commands,
+point sizes, block styles, change of case, the painter, paste cleaning and `read` (what
+`read_content` sends, taken from a copy of the page). It posts the formatting at the cursor to
+`FormatControls::show`, which must never apply anything: buttons act on `clicked`, the two dropdowns
+are guarded by `Shared::syncing`. Edits WebKit has no command for go through `editBlocks`, which
+borrows an alignment command so Undo and Redo keep working; don't set styles on the page directly.
+The view's handlers hold the controls weakly, since the controls hold the view.
+
 To/Cc/Bcc are removable-pill/`FlowBox` chip fields, each on one underlined line
 (`RecipientEntry::new_inline`); the calendar event editor's attendee field and the meeting-forward
 dialog use the stacked layout (`RecipientEntry::new`). A contact list picked from the
@@ -1076,7 +1087,7 @@ button, the row's flag icon and due label, the "Follow up. Due by …" bar and I
 "Flagged email" section (`tasks_view::set_flagged_mail`) lists open flags from `FlaggedMessages`.
 
 **Smaller modules** (one line each): `ribbon.rs` — the shared ribbon component: `RibbonBand`/
-`RibbonGroup`, icon+label dressing, Simplified/Classic layouts, `RibbonIcon` live glyphs and the
+`RibbonGroup`, icon+label dressing, Simplified/Classic layouts (`two_rows` for a grid of bare icons in Classic), `RibbonIcon` live glyphs and the
 `RibbonOverflow` label-drop/More controller used by every module and the composer; `directory.rs` —
 the shared `DirectoryBackend`/`DirectorySource` dispatcher (Graph GAL, LDAP and EDS) with query
 debounce/prefix caching; `file_page.rs` — the File Backstage page and its embedded Options view;

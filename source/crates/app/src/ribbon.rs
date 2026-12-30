@@ -1,8 +1,9 @@
 //! The Outlook-style ribbon: groups of icon+label controls, laid out either
-//! Simplified (one row of 20 px icons, the label beside each; a "plain"
-//! control shows its icon alone) or Classic (named groups in which a large
+//! Simplified (one row of 20 px icons, the label beside each) or Classic (named groups in which a large
 //! control is a 32 px icon over its label and small ones, a 16 px icon beside
-//! the label, stack three to a column).
+//! the label, stack three to a column). A group of formatting icons can ask
+//! for two rows of bare icons in Classic instead ([`RibbonGroup::two_rows`]),
+//! as Outlook's Basic Text group has.
 //!
 //! The ribbon only presents widgets the caller has already built and wired.
 //! [`RibbonGroup`]'s `button`/`toggle`/`menu`/`split` (large) and their
@@ -222,9 +223,8 @@ struct ControlParts {
     label: glib::WeakRef<gtk::Label>,
     widget: glib::WeakRef<gtk::Widget>,
     size: RibbonSize,
-    /// Its icon says what it is, so the Simplified row shows it without its
-    /// label (Bold, Italic, the alignments).
-    plain: bool,
+    /// Its row in a [`RibbonGroup::two_rows`] group: 0 or 1.
+    grid_row: Option<usize>,
     /// True while the control has been moved into the More popover.
     in_overflow: Cell<bool>,
     /// Whether the "close More after activating this control" handler has
@@ -308,7 +308,7 @@ impl RibbonBand {
             state: self.state.clone(),
             row,
             group_index,
-            plain: Cell::new(false),
+            grid_row: Cell::new(None),
         };
         build(&group)
     }
@@ -335,7 +335,7 @@ impl RibbonBand {
             state: self.state.clone(),
             row,
             group_index,
-            plain: Cell::new(false),
+            grid_row: Cell::new(None),
         }
     }
 
@@ -350,9 +350,8 @@ pub(crate) struct RibbonGroup {
     state: Rc<RefCell<BandState>>,
     row: gtk::Box,
     group_index: usize,
-    /// Set by [`RibbonGroup::plain`]: the controls dressed after it drop their
-    /// labels in the Simplified row.
-    plain: Cell<bool>,
+    /// The row the next control goes to, in a [`RibbonGroup::two_rows`] group.
+    grid_row: Cell<Option<usize>>,
 }
 
 impl RibbonGroup {
@@ -408,10 +407,17 @@ impl RibbonGroup {
         self.register_widget(widget, glib::WeakRef::new(), glib::WeakRef::new(), glib::WeakRef::new(), RibbonSize::Small);
     }
 
-    /// Mark the controls dressed from here on as ones whose icon says what
-    /// they are (Bold, Italic): the Simplified row shows them without labels.
-    pub(crate) fn plain(&self) {
-        self.plain.set(true);
+    /// Lay the controls dressed from here on out as Outlook does its
+    /// formatting groups: two rows of icons in the Classic layout. Their
+    /// icons say what they are (Bold, Italic), so neither layout labels them,
+    /// only More does. For groups made of small controls alone.
+    pub(crate) fn two_rows(&self) {
+        self.grid_row.set(Some(0));
+    }
+
+    /// Start the second row of a [`RibbonGroup::two_rows`] group.
+    pub(crate) fn next_row(&self) {
+        self.grid_row.set(Some(1));
     }
 
     fn dress_button(&self, button: &gtk::Button, icon: &str, label: &str, size: RibbonSize) -> RibbonIcon {
@@ -473,7 +479,7 @@ impl RibbonGroup {
             label,
             widget: widget.downgrade(),
             size,
-            plain: self.plain.get(),
+            grid_row: self.grid_row.get(),
             in_overflow: Cell::new(false),
             closes_more_on_click: Cell::new(false),
         };
@@ -535,18 +541,19 @@ fn style_parts(control: &ControlParts, compact: bool, mode: RibbonMode) {
         (false, RibbonMode::Classic, RibbonSize::Small) => Look::Small,
     };
     style_control(&content, &image, &label, look);
-    // Compact mode drops labels, and a plain control has none in the
-    // Simplified row; the More popover keeps them so its entries stay
+    // Compact mode drops labels, and a two-row group's icons have none in
+    // either layout; the More popover keeps them so its entries stay
     // identifiable.
-    let hidden = compact || (control.plain && mode == RibbonMode::Simplified);
+    let hidden = compact || control.grid_row.is_some();
     label.set_visible(in_overflow || !hidden);
 }
 
 /// One place in a group's row: a control by itself, or a column of up to
-/// three small ones (Classic only).
+/// three small ones or two rows of icons (Classic only).
 enum Slot {
     Alone(gtk::Widget),
     Column(Vec<gtk::Widget>),
+    Rows([Vec<gtk::Widget>; 2]),
 }
 
 /// How many small controls a Classic column holds.
@@ -569,7 +576,14 @@ fn place_group(state: &BandState, group: &BandGroup, mode: RibbonMode) {
         let Some(widget) = control.widget.upgrade() else {
             continue;
         };
-        if mode == RibbonMode::Classic && control.size == RibbonSize::Small {
+        if let (RibbonMode::Classic, Some(grid_row)) = (mode, control.grid_row) {
+            if !matches!(slots.last(), Some(Slot::Rows(_))) {
+                slots.push(Slot::Rows([Vec::new(), Vec::new()]));
+            }
+            if let Some(Slot::Rows(rows)) = slots.last_mut() {
+                rows[grid_row].push(widget);
+            }
+        } else if mode == RibbonMode::Classic && control.size == RibbonSize::Small {
             match slots.last_mut() {
                 Some(Slot::Column(column)) if column.len() < COLUMN_LEN => column.push(widget),
                 _ => slots.push(Slot::Column(vec![widget])),
@@ -582,9 +596,10 @@ fn place_group(state: &BandState, group: &BandGroup, mode: RibbonMode) {
         return;
     }
     for slot in &slots {
-        let widgets = match slot {
-            Slot::Alone(widget) => std::slice::from_ref(widget),
-            Slot::Column(column) => column.as_slice(),
+        let widgets: Vec<&gtk::Widget> = match slot {
+            Slot::Alone(widget) => vec![widget],
+            Slot::Column(column) => column.iter().collect(),
+            Slot::Rows(rows) => rows.iter().flatten().collect(),
         };
         for widget in widgets {
             if widget.parent().is_some() {
@@ -611,6 +626,19 @@ fn place_group(state: &BandState, group: &BandGroup, mode: RibbonMode) {
                 }
                 row.append(&column);
             }
+            Slot::Rows(rows) => {
+                let grid = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).build();
+                grid.add_css_class("ribbon-grid");
+                for widgets in rows {
+                    let line = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(2).build();
+                    for widget in widgets {
+                        widget.set_halign(gtk::Align::Fill);
+                        line.append(&widget);
+                    }
+                    grid.append(&line);
+                }
+                row.append(&grid);
+            }
         }
     }
 }
@@ -625,6 +653,7 @@ fn row_matches(row: &gtk::Box, slots: &[Slot]) -> bool {
         let fits = match slot {
             Slot::Alone(widget) => current == *widget,
             Slot::Column(widgets) => current.has_css_class("ribbon-small-column") && children(&current) == *widgets,
+            Slot::Rows(rows) => current.has_css_class("ribbon-grid") && children(&current).iter().map(children).eq(rows.iter().cloned()),
         };
         if !fits {
             return false;
@@ -1215,7 +1244,6 @@ mod tests {
         let small: Vec<gtk::Button> = (0..4).map(|_| gtk::Button::new()).collect();
         band.group("Basic Text", |group| {
             group.button(&large, "mail-attachment-symbolic", "Attach");
-            group.plain();
             for button in &small {
                 group.small_button(button, "format-text-bold-symbolic", "Bold");
             }
@@ -1232,10 +1260,9 @@ mod tests {
                 .expect("label")
         };
 
-        // Simplified: everything side by side, and a plain control's label is gone.
+        // Simplified: everything side by side.
         assert!(small.iter().all(|button| button.parent().as_ref() == Some(&row_widget)));
         assert!(label_of(&large).is_visible());
-        assert!(!label_of(&small[0]).is_visible());
 
         // Classic: the large control alone, then the small ones three to a
         // column, each with its label beside its icon.
@@ -1279,6 +1306,65 @@ mod tests {
         style.set_mode(RibbonMode::Simplified);
         assert!(small.iter().all(|button| button.parent().as_ref() == Some(&row_widget)));
         assert_eq!(children(&row_widget).len(), 5);
+    }
+
+    #[test]
+    fn a_two_row_group_is_a_grid_of_icons_in_classic() {
+        if !crate::gtk_test::gtk_ready() {
+            return;
+        }
+        let style = RibbonStyle::new(RibbonMode::Simplified);
+        let band = RibbonBand::new(&style, &[]);
+        let buttons: Vec<gtk::Button> = (0..5).map(|_| gtk::Button::new()).collect();
+        band.group("Basic Text", |group| {
+            group.two_rows();
+            for button in &buttons[..2] {
+                group.small_button(button, "format-text-bold-symbolic", "Bold");
+            }
+            group.next_row();
+            for button in &buttons[2..] {
+                group.small_button(button, "format-text-italic-symbolic", "Italic");
+            }
+        });
+        let row = band.root().first_child().and_then(|group| group.first_child()).expect("group row");
+        let widgets: Vec<gtk::Widget> = buttons.iter().map(|button| button.clone().upcast()).collect();
+        let label = |button: &gtk::Button| button.child().and_then(|content| content.last_child()).expect("label");
+
+        // Simplified: one row, in order, icons alone.
+        assert_eq!(children(&row), widgets);
+        assert!(!label(&buttons[0]).is_visible());
+
+        // Classic: two rows, still without labels.
+        style.set_mode(RibbonMode::Classic);
+        let grid = row.first_child().expect("a grid");
+        let lines = children(&grid);
+        assert_eq!(children(&row).len(), 1);
+        assert_eq!((children(&lines[0]), children(&lines[1])), (widgets[..2].to_vec(), widgets[2..].to_vec()));
+        assert!(!label(&buttons[0]).is_visible());
+        apply_band(band.root(), &band.state.borrow(), RibbonMode::Classic);
+        assert_eq!(row.first_child().as_ref(), Some(&grid), "placing again changes nothing");
+
+        // In More a control has its name; it comes back to its own place.
+        let more_band = RibbonBand::new(&style, &[]);
+        let more_button = gtk::MenuButton::new();
+        more_band.standalone().menu(&more_button, "view-more-symbolic", "More");
+        let overflow_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let extras_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let separator = gtk::Separator::new(gtk::Orientation::Horizontal);
+        let overflow = RibbonOverflow::new(&style, &more_button, &overflow_box, &extras_box, &separator, &more_band);
+        overflow.add_band(&band);
+        let registered = RegisteredBand {
+            root: band.root().downgrade(),
+            state: band.state.clone(),
+        };
+        overflow.inner.move_control_to_overflow(&registered, 4);
+        assert!(label(&buttons[4]).is_visible());
+        overflow.inner.restore_all();
+        let lines = children(&row.first_child().expect("a grid"));
+        assert_eq!(children(&lines[1]), widgets[2..].to_vec());
+
+        style.set_mode(RibbonMode::Simplified);
+        assert_eq!(children(&row), widgets);
     }
 
     #[test]

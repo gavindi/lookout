@@ -15,6 +15,16 @@
         <file alias="icons/pinned-1-symbolic.svg">resources/icons/pinned-1-symbolic.svg</file>
         <file alias="icons/unpinned-1-symbolic.svg">resources/icons/unpinned-1-symbolic.svg</file>
         <file alias="icons/signature-1-symbolic.svg">resources/icons/signature-1-symbolic.svg</file>
+        <file alias="icons/format-line-spacing-symbolic.svg">resources/icons/format-line-spacing-symbolic.svg</file>
+        <file alias="icons/format-painter-symbolic.svg">resources/icons/format-painter-symbolic.svg</file>
+        <file alias="icons/format-quote-symbolic.svg">resources/icons/format-quote-symbolic.svg</file>
+        <file alias="icons/format-text-case-symbolic.svg">resources/icons/format-text-case-symbolic.svg</file>
+        <file alias="icons/format-text-color-symbolic.svg">resources/icons/format-text-color-symbolic.svg</file>
+        <file alias="icons/format-text-highlight-symbolic.svg">resources/icons/format-text-highlight-symbolic.svg</file>
+        <file alias="icons/format-text-styles-symbolic.svg">resources/icons/format-text-styles-symbolic.svg</file>
+        <file alias="icons/format-text-subscript-symbolic.svg">resources/icons/format-text-subscript-symbolic.svg</file>
+        <file alias="icons/format-text-superscript-symbolic.svg">resources/icons/format-text-superscript-symbolic.svg</file>
+        <file alias="icons/insert-hr-symbolic.svg">resources/icons/insert-hr-symbolic.svg</file>
         <file alias="backgrounds/background2.jpg">resources/backgrounds/background2.jpg</file>
         <file alias="themes/base.css">themes/base.css</file>
         <file alias="themes/flat-dark.css">themes/flat-dark.css</file>
@@ -47,9 +57,13 @@
         <file alias="icons/Lookout-Fluent/scalable/actions/edit-clear-all-symbolic.svg">icons/fluent/scalable/actions/edit-clear-all-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/edit-clear-symbolic.svg">icons/fluent/scalable/actions/edit-clear-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/edit-copy-symbolic.svg">icons/fluent/scalable/actions/edit-copy-symbolic.svg</file>
+        <file alias="icons/Lookout-Fluent/scalable/actions/edit-cut-symbolic.svg">icons/fluent/scalable/actions/edit-cut-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/edit-delete-symbolic.svg">icons/fluent/scalable/actions/edit-delete-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/edit-find-symbolic.svg">icons/fluent/scalable/actions/edit-find-symbolic.svg</file>
+        <file alias="icons/Lookout-Fluent/scalable/actions/edit-paste-symbolic.svg">icons/fluent/scalable/actions/edit-paste-symbolic.svg</file>
+        <file alias="icons/Lookout-Fluent/scalable/actions/edit-redo-symbolic.svg">icons/fluent/scalable/actions/edit-redo-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/edit-select-all-symbolic.svg">icons/fluent/scalable/actions/edit-select-all-symbolic.svg</file>
+        <file alias="icons/Lookout-Fluent/scalable/actions/edit-undo-symbolic.svg">icons/fluent/scalable/actions/edit-undo-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/emblem-important-symbolic.svg">icons/fluent/scalable/actions/emblem-important-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/emblem-ok-symbolic.svg">icons/fluent/scalable/actions/emblem-ok-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/emblem-synchronizing-symbolic.svg">icons/fluent/scalable/actions/emblem-synchronizing-symbolic.svg</file>
@@ -68,6 +82,8 @@
         <file alias="icons/Lookout-Fluent/scalable/actions/format-justify-left-symbolic.svg">icons/fluent/scalable/actions/format-justify-left-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/format-justify-right-symbolic.svg">icons/fluent/scalable/actions/format-justify-right-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/format-text-bold-symbolic.svg">icons/fluent/scalable/actions/format-text-bold-symbolic.svg</file>
+        <file alias="icons/Lookout-Fluent/scalable/actions/format-text-direction-ltr-symbolic.svg">icons/fluent/scalable/actions/format-text-direction-ltr-symbolic.svg</file>
+        <file alias="icons/Lookout-Fluent/scalable/actions/format-text-direction-rtl-symbolic.svg">icons/fluent/scalable/actions/format-text-direction-rtl-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/format-text-italic-symbolic.svg">icons/fluent/scalable/actions/format-text-italic-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/format-text-strikethrough-symbolic.svg">icons/fluent/scalable/actions/format-text-strikethrough-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/format-text-underline-symbolic.svg">icons/fluent/scalable/actions/format-text-underline-symbolic.svg</file>
@@ -85,8 +101,6 @@
         <file alias="icons/Lookout-Fluent/scalable/actions/insert-image-symbolic.svg">icons/fluent/scalable/actions/insert-image-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/insert-link-symbolic.svg">icons/fluent/scalable/actions/insert-link-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/list-add-symbolic.svg">icons/fluent/scalable/actions/list-add-symbolic.svg</file>
-        <file alias="icons/Lookout-Fluent/scalable/actions/list-bullet-symbolic.svg">icons/fluent/scalable/actions/list-bullet-symbolic.svg</file>
-        <file alias="icons/Lookout-Fluent/scalable/actions/list-number-symbolic.svg">icons/fluent/scalable/actions/list-number-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/list-remove-symbolic.svg">icons/fluent/scalable/actions/list-remove-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/mail-archive-symbolic.svg">icons/fluent/scalable/actions/mail-archive-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/mail-attachment-symbolic.svg">icons/fluent/scalable/actions/mail-attachment-symbolic.svg</file>
@@ -144,6 +158,8 @@
         <file alias="icons/Lookout-Fluent/scalable/actions/view-dual-symbolic.svg">icons/fluent/scalable/actions/view-dual-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/view-filter-symbolic.svg">icons/fluent/scalable/actions/view-filter-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/view-grid-symbolic.svg">icons/fluent/scalable/actions/view-grid-symbolic.svg</file>
+        <file alias="icons/Lookout-Fluent/scalable/actions/view-list-bullet-symbolic.svg">icons/fluent/scalable/actions/view-list-bullet-symbolic.svg</file>
+        <file alias="icons/Lookout-Fluent/scalable/actions/view-list-ordered-symbolic.svg">icons/fluent/scalable/actions/view-list-ordered-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/view-list-symbolic.svg">icons/fluent/scalable/actions/view-list-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/view-more-symbolic.svg">icons/fluent/scalable/actions/view-more-symbolic.svg</file>
         <file alias="icons/Lookout-Fluent/scalable/actions/view-paged-symbolic.svg">icons/fluent/scalable/actions/view-paged-symbolic.svg</file>

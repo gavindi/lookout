@@ -101,8 +101,8 @@ mail-mark-read-symbolic	Mail Read	regular
 mail-inbox-symbolic	Mail Inbox	regular
 mail-flag-symbolic	Flag	filled
 list-remove-symbolic	Subtract	regular
-list-number-symbolic	Text Number List LTR	regular
-list-bullet-symbolic	Text Bullet List	regular
+view-list-ordered-symbolic	Text Number List LTR	regular
+view-list-bullet-symbolic	Text Bullet List	regular
 insert-link-symbolic	Link	regular
 insert-image-symbolic	Image	regular
 insert-hr-symbolic	Line Horizontal 1	regular
@@ -152,3 +152,9 @@ audio-x-generic-symbolic	Music Note 1	regular
 application-exit-symbolic	Sign Out	regular
 accessories-text-editor-symbolic	Document Edit	regular
 applications-graphics-symbolic	Paint Brush	regular
+edit-cut-symbolic	Cut	regular
+edit-paste-symbolic	Clipboard Paste	regular
+edit-undo-symbolic	Arrow Undo	regular
+edit-redo-symbolic	Arrow Redo	regular
+format-text-direction-ltr-symbolic	Text Paragraph Direction Right	regular
+format-text-direction-rtl-symbolic	Text Paragraph Direction Left	regular
