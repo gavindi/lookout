@@ -296,11 +296,13 @@ fn document_csp(cards: &[Card]) -> &'static str {
 /// subject sits in the pane's native header.)
 pub fn build_document(cards: &[Card], now: DateTime<Utc>, dark: bool) -> String {
     let mut html = String::new();
-    html.push_str("<!doctype html><html><head><meta charset=\"utf-8\">");
+    html.push_str("<!doctype html>");
+    html.push_str(if dark { "<html class=\"dark\">" } else { "<html>" });
+    html.push_str("<head><meta charset=\"utf-8\">");
     html.push_str(&format!("<meta http-equiv=\"Content-Security-Policy\" content=\"{}\">", document_csp(cards)));
     html.push_str("<style>");
     html.push_str(DOCUMENT_CSS);
-    html.push_str(if dark { "</style></head><body class=\"dark\">" } else { "</style></head><body>" });
+    html.push_str("</style></head><body>");
     html.push_str(&format!(
         "<div class=\"toolbar\"><span class=\"count\">{}</span><button type=\"button\" class=\"link\" data-action=\"expand-all\">Expand all</button><button type=\"button\" class=\"link\" data-action=\"collapse-all\">Collapse all</button></div>",
         if cards.len() == 1 { "1 message".to_string() } else { format!("{} messages", cards.len()) }
@@ -522,10 +524,15 @@ pub fn js_restore_scroll(y: f64) -> String {
 }
 
 /// The conversation document's own look: libadwaita-like cards in light
-/// and dark, following the system scheme.
+/// and dark. The `dark` class on the root (the pane's message theme toggle)
+/// picks the palette, so the cards always match the message text inside
+/// them; WebKit's `prefers-color-scheme` stays `light` under libadwaita even
+/// when the app is dark. The body frames stay in the light scheme, as the
+/// message documents are: a frame whose scheme differs from its document's
+/// can be given an opaque white backdrop.
 const DOCUMENT_CSS: &str = r#"
-:root { color-scheme: light dark; --bg: #fafafb; --card: #ffffff; --fg: #1e1e20; --dim: #6b6b70; --line: rgba(0,0,0,.09); --accent: #3584e4; --chip: rgba(0,0,0,.06); --note: #fdf4d7; }
-@media (prefers-color-scheme: dark) { :root { --bg: #222226; --card: #2e2e32; --fg: #f0f0f2; --dim: #a0a0a8; --line: rgba(255,255,255,.1); --accent: #78aeed; --chip: rgba(255,255,255,.1); --note: #4a4120; } }
+:root { color-scheme: light; --bg: #fafafb; --card: #ffffff; --fg: #1e1e20; --dim: #6b6b70; --line: rgba(0,0,0,.09); --accent: #3584e4; --chip: rgba(0,0,0,.06); --note: #fdf4d7; --alert: #c01c28; }
+:root.dark { color-scheme: dark; --bg: #222226; --card: #2e2e32; --fg: #f0f0f2; --dim: #a0a0a8; --line: rgba(255,255,255,.1); --accent: #78aeed; --chip: rgba(255,255,255,.1); --note: #4a4120; --alert: #ff7b63; }
 html, body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.4 system-ui, sans-serif; }
 body { padding: 8px 12px 16px; }
 .toolbar { display: flex; align-items: center; gap: 12px; padding: 0 4px 8px; color: var(--dim); font-size: 12px; }
@@ -546,7 +553,7 @@ button.link:hover { text-decoration: underline; }
 .unread .sender { color: var(--accent); }
 .chips { flex: 1; display: flex; gap: 4px; flex-wrap: wrap; min-width: 0; }
 .chip { font-size: 11px; padding: 0 6px; border-radius: 8px; background: var(--chip); color: var(--dim); white-space: nowrap; }
-.chip.important { color: #c01c28; } .chip.draft { color: #c01c28; } .chip.flag { color: #c01c28; }
+.chip.important, .chip.draft, .chip.flag { color: var(--alert); }
 .date { flex: none; color: var(--dim); font-size: 12px; }
 .recipients, .preview { color: var(--dim); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .card:not(.expanded) .recipients, .card.expanded .preview { display: none; }
@@ -558,7 +565,7 @@ button.link:hover { text-decoration: underline; }
 .tile:hover { border-color: var(--accent); }
 .tile-name { max-width: 200px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tile-size { color: var(--dim); font-size: 11px; }
-iframe.body { display: block; width: 100%; height: 40px; border: 0; background: #fff; border-radius: 4px; }
+iframe.body { color-scheme: light; display: block; width: 100%; height: 40px; border: 0; background: #fff; border-radius: 4px; }
 .dark iframe.body { background: transparent; }
 .loading { color: var(--dim); padding: 8px 0; }
 .actions { display: flex; gap: 6px; margin-top: 10px; }
@@ -766,7 +773,21 @@ mod tests {
         assert!(doc.contains(">1 message<"));
         let trusting = vec![card(member, true, Some(&body_srcdoc(&body, 0, true, true, false)))];
         assert!(build_document(&trusting, Utc::now(), true).contains("default-src * data: cid: blob:"));
-        assert!(build_document(&trusting, Utc::now(), true).contains("<body class=\"dark\">"));
+    }
+
+    #[test]
+    fn the_theme_toggle_alone_picks_the_document_palette() {
+        let light = build_document(&[], Utc::now(), false);
+        let dark = build_document(&[], Utc::now(), true);
+        assert!(dark.contains("<html class=\"dark\">"), "{dark}");
+        assert!(light.contains("<html>") && !light.contains("class=\"dark\""), "{light}");
+        for doc in [light, dark] {
+            // WebKit's media query stays light under libadwaita, which put
+            // the dark override's light text on white cards.
+            assert!(!doc.contains("prefers-color-scheme"));
+            assert!(doc.contains(":root.dark { color-scheme: dark;"));
+            assert!(doc.contains("iframe.body { color-scheme: light;"));
+        }
     }
 
     #[test]

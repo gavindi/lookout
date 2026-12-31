@@ -75,6 +75,11 @@
     <color type="primary" scheme_preference="dark">#006cb7</color>
   </branding>
   <releases>
+    <release version="0.9.333" date="2026-12-31">
+      <description>
+        <p>Fixed conversations being unreadable in dark mode, with white message text on a white background. The message cards now turn dark along with the text, and the sun and moon button switches both.</p>
+      </description>
+    </release>
     <release version="0.9.332" date="2026-12-30">
       <description>
         <p>Writing a message now has the formatting tools you know from Outlook: any installed font, sizes in points, highlight colours, headings, quotes, superscript and subscript, line spacing, text direction, change of case and a format painter. The toolbar shows the formatting at the cursor. Paste keeps the source's formatting, merges it with yours, or keeps the text only (Ctrl+Shift+V). A font chosen for a message is now sent with it. The signature and template editors have the same tools.</p>

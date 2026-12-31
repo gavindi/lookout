@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Git tag to build and release (e.g. 0.9.332)"
+        description: "Git tag to build and release (e.g. 0.9.333)"
         required: true
 
 defaults:
